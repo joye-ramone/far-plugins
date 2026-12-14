@@ -160,7 +160,7 @@ interface
     public
       function _AddRef :Integer; virtual; stdcall;
       function _Release :Integer; virtual; stdcall;
-      function QueryInterface({$ifdef CPUAARCH64}constref{$else}const{$endif} IID: TGUID; out Obj) :HResult; virtual; stdcall;
+      function QueryInterface({$ifdef FPC}constref{$else}const{$endif} IID: TGUID; out Obj) :HResult; virtual; stdcall;
       function GetInstance :TBasis; stdcall;
 
     protected
@@ -512,7 +512,7 @@ interface
     TThreadPriority = (tpIdle, tpLowest, tpLower, tpNormal, tpHigher, tpHighest, tpTimeCritical);
 
    {$ifndef bDelphi15}
-    TThreadID = {$ifdef CPUAARCH64}System.TThreadID{$else}THandle{$endif};
+    TThreadID = {$ifdef FPC}System.TThreadID{$else}THandle{$endif};
    {$endif bDelphi15}
 
     TThread = class
@@ -773,7 +773,7 @@ interface
   end;
 
 
-  function TComBasis.QueryInterface({$ifdef CPUAARCH64}constref{$else}const{$endif} IID: TGUID; out Obj) :HResult; {virtual;}
+  function TComBasis.QueryInterface({$ifdef FPC}constref{$else}const{$endif} IID: TGUID; out Obj) :HResult; {virtual;}
   begin
     if GetInterface(IID, Obj) then
       Result := S_OK
@@ -2224,7 +2224,7 @@ interface
  { TBits                                                                       }
  {-----------------------------------------------------------------------------}
 
- {$ifdef CPUAARCH64}
+ {$if defined(CPUAARCH64) or defined(FPC)}
   procedure _SetBit(ABits :Pointer; ABitIdx :TIntPtr);
   var
     vWord :PCardinal;
