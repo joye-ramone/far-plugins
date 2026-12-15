@@ -26,6 +26,7 @@ interface
     FarCtrl,
     FarMatch,
     VisCompCtrl,
+    VisCompArchive,
     VisCompTexts;
 
 
@@ -87,6 +88,7 @@ interface
       CRCs    :Array[0..1] of TCRC;
 
       Content :TCompareContent;
+      NeedRead :Boolean;       { To be extracted and compared, see CompareArchives }
 
     public
       destructor Destroy; override;
@@ -132,6 +134,17 @@ interface
       function CanRecurse :Boolean; virtual;
       function CanGetFile :Boolean; virtual;
       function CanGetCRC :Boolean; virtual;
+      function CanReadFile :Boolean; virtual;
+
+      { An archive or another plugin panel: files must be extracted to be read }
+      function IsArchive :Boolean; virtual;
+      { Adds files and folders (with '\' at the end) of AFolder to the extracted ones }
+      procedure PrepareFiles(const AFolder :TString; ANames :TStringList); virtual;
+      procedure ReleaseFiles; virtual;
+      { True if files of AFolder were not extracted with its parent folder, and it must be done separately }
+      function NeedRetry(const AFolder :TString) :Boolean; virtual;
+      { True if the folder can be extracted with one call. Adds its size }
+      function CanExtractWhole(const AFolder :TString; var ASize :Int64) :Boolean; virtual;
 
     protected
       FFolder     :TString;
@@ -155,17 +168,38 @@ interface
     TPluginProvider = class(TDataProvider)
     public
       constructor CreateEx(const AFolder :TString; ASide :Integer);
+      destructor Destroy; override;
       procedure Enumerate(const AFolder :TString); override;
 
       function CanRecurse :Boolean; override;
       function CanGetFile :Boolean; override;
+      function CanReadFile :Boolean; override;
       function GetPanelTitle(const AFolder :TString) :TString; override;
+      function GetRealFileName(const AFolder, AFileName :TString) :TString; override;
+
+      function IsArchive :Boolean; override;
+      procedure PrepareFiles(const AFolder :TString; ANames :TStringList); override;
+      procedure ReleaseFiles; override;
+      function NeedRetry(const AFolder :TString) :Boolean; override;
+      function CanExtractWhole(const AFolder :TString; var ASize :Int64) :Boolean; override;
 
     private
       FSide     :Integer;
       FActive   :Boolean;
       FRealFile :Boolean;
       FTitle    :TString;
+
+      FReader   :TPanelReader;
+      FWarned   :Boolean;
+      FScan     :TPanelFolder;  { Folder that is being enumerated }
+      FBatchDir :TString;       { Files of the current PrepareFiles... }
+      FBatchFolders :TStringList; { ...'\' + folder of the panel -> number of the subfolder in FBatchDir }
+      FKeepNames :TStringList;  { Files opened by the user... }
+      FKeepDirs :TStringList;   { ...and their temp folders }
+
+      procedure AddPanelItem(const AItem :TPluginPanelItem);
+      function GetBatchFolder(const AFolder :TString) :TString;
+      function ExtractFiles(const AFolder :TString; ANames :TStringList; const ADestFolder :TString) :Boolean;
     end;
 
 
@@ -178,7 +212,9 @@ interface
       procedure CompareFolderContents(AFolder :TCmpFolder);
 
       function NeedCompareFiles(AItem :TCmpFileItem) :Boolean;
+      function CanReadItem(AItem :TCmpFileItem) :Boolean;
       procedure CompareFilesContents(const ABaseFolder :TString; AList :TStringList);
+      procedure CompareArchives(AList :TStringList);
 
       function CompareContents(const AFileName1, AFileName2 :TString; AItem :TCmpFileItem) :Boolean;
       function CompareContentsText(const AFileName1, AFileName2 :TString) :Boolean;
@@ -195,6 +231,8 @@ interface
       function CanCompareCRC :Boolean;
       function CanCompareContents :Boolean;
       function CanGetFile(ASide :Integer) :Boolean;
+      function CanReadFile(ASide :Integer) :Boolean;
+      function HasArchive :Boolean;
 
       procedure AddItem(const AName :TString; Attr :Word; ASize :Int64; ATime :Integer; ACRC :TCRC = 0);
 
@@ -226,6 +264,7 @@ interface
       procedure DoneProgress;
       procedure ShowProgress(const AMess :TString; APerc :Integer);
       procedure UpdateProgress2(AddSize :Int64);
+      procedure CompareItem(AItem :TCmpFileItem);
 
     public
       property Results :TCmpFolder read FResults;
@@ -244,6 +283,8 @@ interface
 
   const
     cTmpBufSize = 1 * 1024 * 1024;
+    cBatchSize  = 256 * 1024 * 1024;  { How much to extract from archives to the temp folder at once }
+    cExtraSize  = 16 * 1024 * 1024;   { How much not needed may be extracted with a folder }
 
   var
     vTmpBuf1 :Pointer;
@@ -527,6 +568,40 @@ interface
   end;
 
 
+  function TDataProvider.CanReadFile :Boolean; {virtual;}
+  begin
+    Result := CanGetFile;
+  end;
+
+
+  function TDataProvider.IsArchive :Boolean; {virtual;}
+  begin
+    Result := False;
+  end;
+
+
+  procedure TDataProvider.PrepareFiles(const AFolder :TString; ANames :TStringList); {virtual;}
+  begin
+  end;
+
+
+  function TDataProvider.NeedRetry(const AFolder :TString) :Boolean; {virtual;}
+  begin
+    Result := False;
+  end;
+
+
+  function TDataProvider.CanExtractWhole(const AFolder :TString; var ASize :Int64) :Boolean; {virtual;}
+  begin
+    Result := True;
+  end;
+
+
+  procedure TDataProvider.ReleaseFiles; {virtual;}
+  begin
+  end;
+
+
   function TDataProvider.MakePath(const AFolder :TString) :TString; {virtual;}
   begin
     Result := AddFileName(FFolder, AFolder)
@@ -669,9 +744,24 @@ interface
   end;
 
 
+  destructor TPluginProvider.Destroy; {override;}
+  var
+    I :Integer;
+  begin
+    ReleaseFiles;
+    if FKeepDirs <> nil then
+      for I := 0 to FKeepDirs.Count - 1 do
+        DeleteTempFolder(FKeepDirs[I]);
+    FreeObj(FKeepDirs);
+    FreeObj(FKeepNames);
+    FreeObj(FReader);
+    inherited Destroy;
+  end;
+
+
   function TPluginProvider.CanRecurse :Boolean; {override;}
   begin
-    Result := False;
+    Result := (FReader <> nil) and FReader.CanOpenFolders;
   end;
 
 
@@ -681,9 +771,217 @@ interface
   end;
 
 
+  function TPluginProvider.CanReadFile :Boolean; {override;}
+  begin
+    Result := FRealFile or IsArchive;
+  end;
+
+
+  function TPluginProvider.IsArchive :Boolean; {override;}
+  begin
+    Result := FReader <> nil;
+  end;
+
+
+  function TPluginProvider.ExtractFiles(const AFolder :TString; ANames :TStringList; const ADestFolder :TString) :Boolean;
+  begin
+    Result := (ADestFolder <> '') and FReader.Extract(FReader.Root.FindFolder(AFolder), ANames, ADestFolder);
+    if Result then
+      DeleteLinks(ADestFolder)
+    else
+    if not FWarned then begin
+      FWarned := True;
+      ShowMessage(GetMsgStr(strError), GetMsgStr(strErrReadPanel), FMSG_WARNING or FMSG_MB_OK);
+    end;
+  end;
+
+
+  procedure TPluginProvider.PrepareFiles(const AFolder :TString; ANames :TStringList); {override;}
+  var
+    I, vNum :Integer;
+    vDest, vName :TString;
+    vFolder :TPanelFolder;
+  begin
+    if FBatchFolders = nil then begin
+      FBatchDir := CreateTempFolder;
+      FBatchFolders := TStringList.Create;
+      FBatchFolders.Sorted := True;
+    end;
+
+    vNum := FBatchFolders.Count + 1;
+    vDest := '';
+    if FBatchDir <> '' then
+      vDest := CreateSubFolder(FBatchDir, Int2Str(vNum));
+    FBatchFolders.AddObject('\' + AFolder, Pointer(TIntPtr(vNum)));
+
+    if not ExtractFiles(AFolder, ANames, vDest) then
+      Exit;
+
+    { A folder that was not extracted as a folder: renamed, a partition of a disk image...
+      Its files will be extracted separately }
+    for I := 0 to ANames.Count - 1 do begin
+      vName := ANames[I];
+      if (vName[Length(vName)] = '\') and not TempFolderExists(AddFileName(vDest, RemoveBackSlash(vName))) then begin
+        vFolder := FReader.Root.FindFolder(AddFileName(AFolder, RemoveBackSlash(vName)));
+        if vFolder <> nil then
+          vFolder.Complex := True;
+      end;
+    end;
+  end;
+
+
+  procedure TPluginProvider.ReleaseFiles; {override;}
+  begin
+    DeleteTempFolder(FBatchDir);
+    FBatchDir := '';
+    FreeObj(FBatchFolders);
+  end;
+
+
+  function GetParentFolder(const AFolder :TString) :TString;
+  var
+    I :Integer;
+  begin
+    I := Length(AFolder);
+    while (I > 0) and (AFolder[I] <> '\') do
+      Dec(I);
+    Result := Copy(AFolder, 1, I - 1);
+  end;
+
+
+  function TPluginProvider.NeedRetry(const AFolder :TString) :Boolean; {override;}
+  var
+    vPath :TString;
+    vFolder :TPanelFolder;
+  begin
+    Result := False;
+    if FBatchFolders = nil then
+      Exit;
+    vPath := AFolder;
+    while (vPath <> '') and (FBatchFolders.IndexOf('\' + vPath) = -1) do begin
+      vFolder := FReader.Root.FindFolder(vPath);
+      if (vFolder <> nil) and vFolder.Complex then begin
+        Result := True;
+        Exit;
+      end;
+      vPath := GetParentFolder(vPath);
+    end;
+  end;
+
+
+  function TPluginProvider.CanExtractWhole(const AFolder :TString; var ASize :Int64) :Boolean; {override;}
+  var
+    vFolder :TPanelFolder;
+  begin
+    Result := True;
+    if FReader <> nil then begin
+      vFolder := FReader.Root.FindFolder(AFolder);
+      Result := (vFolder <> nil) and vFolder.CanExtractWhole(Int64(optArchiveSizeLimit) * 1024 * 1024, ASize);
+    end;
+  end;
+
+
+  { Where the files of the folder were extracted }
+  function TPluginProvider.GetBatchFolder(const AFolder :TString) :TString;
+  var
+    vIndex :Integer;
+    vPath, vRest :TString;
+  begin
+    Result := '';
+    vPath := AFolder;
+    vIndex := FBatchFolders.IndexOf('\' + vPath);
+    while (vIndex = -1) and (vPath <> '') do begin
+      vPath := GetParentFolder(vPath);
+      vIndex := FBatchFolders.IndexOf('\' + vPath);
+    end;
+    if (vIndex = -1) or (FBatchDir = '') then
+      Exit;
+
+    vRest := Copy(AFolder, Length(vPath) + 1, MaxInt);
+    if (vRest <> '') and (vRest[1] = '\') then
+      Delete(vRest, 1, 1);
+    Result := AddFileName(AddFileName(FBatchDir, Int2Str(Integer(TIntPtr(Pointer(FBatchFolders.Objects[vIndex]))))), vRest);
+  end;
+
+
+  { For an archive - name of the extracted file, or '' if it cannot be read }
+  function TPluginProvider.GetRealFileName(const AFolder, AFileName :TString) :TString; {override;}
+  var
+    I :Integer;
+    vNames :TStringList;
+    vFolder :TString;
+  begin
+    if FReader = nil then
+      Result := inherited GetRealFileName(AFolder, AFileName)
+    else
+    if FBatchFolders <> nil then
+      Result := GetExtractedFile(GetBatchFolder(AFolder), AFileName)
+    else begin
+      { One file that the user wants to see. It stays until the results are closed:
+        an external compare program may still need it }
+      if FKeepNames = nil then begin
+        FKeepNames := TStringList.Create;
+        FKeepDirs := TStringList.Create;
+      end;
+      I := FKeepNames.IndexOf(AddFileName(AFolder, AFileName));
+      if I <> -1 then begin
+        Result := GetExtractedFile(FKeepDirs[I]);
+        Exit;
+      end;
+
+      Result := '';
+      vFolder := CreateTempFolder;
+      vNames := TStringList.Create;
+      try
+        try
+          vNames.Add(AFileName);
+          if ExtractFiles(AFolder, vNames, vFolder) then
+            Result := GetExtractedFile(vFolder);
+        except
+          on E :ECtrlBreak do
+            {Nothing};
+        end;
+      finally
+        FreeObj(vNames);
+      end;
+
+      if Result <> '' then begin
+        { Changes would not get back to the archive }
+        SetFileAttributes(PTChar(Result), FILE_ATTRIBUTE_READONLY);
+        FKeepNames.Add(AddFileName(AFolder, AFileName));
+        FKeepDirs.Add(vFolder);
+      end else
+        DeleteTempFolder(vFolder);
+    end;
+  end;
+
+
   function TPluginProvider.GetPanelTitle(const AFolder :TString) :TString; {override;}
   begin
     Result := cPlugFakeDrive + FTitle;
+    if AFolder <> '' then
+      Result := cPlugFakeDrive + AddBackSlash(FTitle) + AFolder;
+  end;
+
+
+  procedure TPluginProvider.AddPanelItem(const AItem :TPluginPanelItem);
+  var
+    vName :TString;
+  begin
+   {$ifdef Far3}
+    vName := AItem.FileName;
+    if (vName = '..') or ((vName = '.') and (FScan <> nil)) then
+      Exit;
+    if FScan <> nil then
+      FScan.AddItem(AItem);
+    FComparator.AddItem(vName, AItem.FileAttributes, AItem.FileSize, FileTimeToDosFileDate(AItem.LastWriteTime));
+   {$else}
+    with AItem.FindData do begin
+      vName := cFileName;
+      if {(vName <> '.') and} (vName <> '..') then
+        FComparator.AddItem(vName, dwFileAttributes, nFileSize, FileTimeToDosFileDate(ftLastWriteTime));
+    end;
+   {$endif Far3}
   end;
 
 
@@ -693,35 +991,48 @@ interface
     vInfo :TPanelInfo;
     vHandle :THandle;
     vItem :PPluginPanelItem;
-    vName :TString;
   begin
+    if AFolder <> '' then begin
+      { Subfolder of an archive }
+      FScan := FReader.Root.FindFolder(AFolder);
+      if FScan <> nil then begin
+        FScan.BeginScan;
+        if FReader.ReadFolder(FScan, AddPanelItem) then begin
+          FScan.EndScan;
+          Exit;
+        end;
+      end;
+      if ShowMessage(GetMsgStr(strError), Format(GetMsgStr(strErrReadFolder), [AFolder]), FMSG_WARNING or FMSG_MB_OKCANCEL) <> 0 then
+        CtrlBreakException;
+      Exit;
+    end;
+
     vHandle := HandleIf( FActive, PANEL_ACTIVE, PANEL_PASSIVE );
     FarGetPanelInfo(vHandle, vInfo);
 
     FRealFile := PFLAGS_REALNAMES and vInfo.Flags <> 0;
+    if not FRealFile and (FReader = nil) then
+      FReader := CreatePanelReader(vHandle);
+
+    FScan := nil;
+    if FReader <> nil then begin
+      FScan := FReader.Root;
+      FScan.BeginScan;
+    end;
 
     for I := 0 to vInfo.ItemsNumber - 1 do begin
       vItem := FarPanelItem(vHandle, FCTL_GETPANELITEM, I);
       if vItem = nil then
         Break;
       try
-       {$ifdef Far3}
-        with vItem^ do begin
-          vName := FileName;
-          if {(vName <> '.') and} (vName <> '..') then
-            FComparator.AddItem(vName, FileAttributes, FileSize, FileTimeToDosFileDate(LastWriteTime));
-        end;
-       {$else}
-        with vItem.FindData do begin
-          vName := cFileName;
-          if {(vName <> '.') and} (vName <> '..') then
-            FComparator.AddItem(vName, dwFileAttributes, nFileSize, FileTimeToDosFileDate(ftLastWriteTime));
-        end;
-       {$endif Far3}
+        AddPanelItem(vItem^);
       finally
         MemFree(vItem);
       end;
     end;
+
+    if FScan <> nil then
+      FScan.EndScan;
   end;
 
 
@@ -922,7 +1233,7 @@ interface
         LocCompare(FResults, '', '');
 
         if optScanContents then begin
-          if CanCompareContents or CanCompareCRC then
+          if (CanCompareContents and (optScanArchives or not HasArchive)) or CanCompareCRC then
             CompareFolderContents(FResults);
         end;
 
@@ -947,7 +1258,19 @@ interface
 
   function TComparator.CanCompareContents :Boolean;
   begin
-    Result := FSources[0].CanGetFile and FSources[1].CanGetFile;
+    Result := FSources[0].CanReadFile and FSources[1].CanReadFile;
+  end;
+
+
+  function TComparator.CanReadFile(ASide :Integer) :Boolean;
+  begin
+    Result := FSources[ASide].CanReadFile;
+  end;
+
+
+  function TComparator.HasArchive :Boolean;
+  begin
+    Result := FSources[0].IsArchive or FSources[1].IsArchive;
   end;
 
 
@@ -991,6 +1314,265 @@ interface
   end;
 
 
+  { False for a file in an archive that is over the size limit }
+  function TComparator.CanReadItem(AItem :TCmpFileItem) :Boolean;
+  var
+    I :Integer;
+  begin
+    Result := True;
+    if optArchiveSizeLimit > 0 then
+      for I := 0 to 1 do
+        if FSources[I].IsArchive and (AItem.Size[I] > Int64(optArchiveSizeLimit) * 1024 * 1024) then
+          Result := False;
+  end;
+
+
+  { Reads and compares the files of the item }
+  procedure TComparator.CompareItem(AItem :TCmpFileItem);
+
+    { '' if the file was not extracted, or not completely }
+    function GetFileToCompare(AVer :Integer) :TString;
+    begin
+      Result := RealFileName(AItem, AVer);
+      if FSources[AVer].IsArchive and (Result <> '') and (GetExtractedSize(Result) <> AItem.Size[AVer]) then
+        Result := '';
+    end;
+
+  var
+    vFileName1, vFileName2 :TString;
+  begin
+    if SafeCheck(FLast) or (AItem.Size[0] > 1*1024*1024) then
+      UpdateProgress2(0);
+
+    vFileName1 := GetFileToCompare(0);
+    vFileName2 := GetFileToCompare(1);
+
+    if (vFileName1 = '') or (vFileName2 = '') then
+      { Not extracted }
+      AItem.Content := ccNoCompare
+    else
+    if CompareContents(vFileName1, vFileName2, AItem) then
+      AItem.Content := ccSame
+    else
+      AItem.Content := ccDiff;
+
+    Inc(FFiles);
+    Inc(FSize, AItem.Size[0]);
+  end;
+
+
+  { Compares AList with files from archives. They are extracted in batches: every call of the plugin
+    unpacks a solid archive from the start, so a folder is extracted as a whole if possible,
+    together with the files next to it. }
+  procedure TComparator.CompareArchives(AList :TStringList);
+  var
+    vGroups :TObjList;        { Names to extract from one folder, TStringList }
+    vFolders :TExList;        { ...and the folders, TCmpFolder }
+    vItems :TExList;          { Files to compare }
+    vSize :Int64;
+    vRetry :Boolean;
+
+    procedure ClearMarks(AFolder :TCmpFolder);
+    var
+      I :Integer;
+      vItem :TCmpFileItem;
+    begin
+      for I := 0 to AFolder.Count - 1 do begin
+        vItem := AFolder[I];
+        vItem.NeedRead := False;
+        if vItem.Subs <> nil then
+          ClearMarks(vItem.Subs);
+      end;
+    end;
+
+
+    procedure MarkItem(AItem :TCmpFileItem);
+    var
+      I :Integer;
+    begin
+      if not AItem.BothAttr(faPresent) then
+        Exit;
+      if not AItem.HasAttr(faDirectory) then begin
+        if not NeedCompareFiles(AItem) then
+          AItem.Content := ccDiff
+        else
+        if not CanReadItem(AItem) then
+          AItem.Content := ccNoCompare
+        else
+          AItem.NeedRead := True;
+      end;
+      if AItem.BothAttr(faDirectory) and (AItem.Subs <> nil) then
+        for I := 0 to AItem.Subs.Count - 1 do
+          MarkItem(AItem.Subs[I]);
+    end;
+
+
+    { How much must be read from the archives }
+    function GetSize(AItem :TCmpFileItem) :Int64;
+    var
+      I :Integer;
+    begin
+      Result := 0;
+      for I := 0 to 1 do
+        if FSources[I].IsArchive then
+          Inc(Result, AItem.Size[I]);
+    end;
+
+
+    function GetNeeded(AFolder :TCmpFolder; var ASize :Int64) :Boolean;
+    var
+      I :Integer;
+      vItem :TCmpFileItem;
+    begin
+      Result := False;
+      for I := 0 to AFolder.Count - 1 do begin
+        vItem := AFolder[I];
+        if vItem.NeedRead then begin
+          Result := True;
+          Inc(ASize, GetSize(vItem));
+        end else
+        if vItem.Subs <> nil then
+          if GetNeeded(vItem.Subs, ASize) then
+            Result := True;
+      end;
+    end;
+
+
+    procedure Flush;
+    var
+      I, J :Integer;
+      vItem :TCmpFileItem;
+      vFolder :TCmpFolder;
+    begin
+      try
+        for J := 0 to 1 do
+          if FSources[J].IsArchive then
+            for I := 0 to vGroups.Count - 1 do begin
+              vFolder := TCmpFolder(vFolders[I]);
+              FCurFile := vFolder.GetFolder(J);
+              if SafeCheck(FLast) then
+                UpdateProgress2(0);
+              FSources[J].PrepareFiles(vFolder.GetFolder(J), TStringList(vGroups[I]));
+            end;
+
+        for I := 0 to vItems.Count - 1 do begin
+          vItem := TCmpFileItem(vItems[I]);
+          if FSources[0].NeedRetry(vItem.ParentGroup.Folder1) or FSources[1].NeedRetry(vItem.ParentGroup.Folder2) then
+            vRetry := True
+          else begin
+            vItem.NeedRead := False;
+            FCurFile := AddFileName(vItem.ParentGroup.GetFolder(IntIf(FSources[0].IsArchive, 0, 1)), vItem.Name);
+            CompareItem(vItem);
+          end;
+        end;
+
+      finally
+        FSources[0].ReleaseFiles;
+        FSources[1].ReleaseFiles;
+        vGroups.FreeAll;
+        vFolders.Clear;
+        vItems.Clear;
+        vSize := 0;
+      end;
+    end;
+
+
+    procedure AddFiles(AItem :TCmpFileItem);
+    var
+      I :Integer;
+    begin
+      if AItem.NeedRead then
+        vItems.Add(AItem)
+      else
+      if AItem.Subs <> nil then
+        for I := 0 to AItem.Subs.Count - 1 do
+          AddFiles(AItem.Subs[I]);
+    end;
+
+
+    { AItem - a file, or a folder to extract as a whole }
+    procedure AddToBatch(AItem :TCmpFileItem; ASize :Int64);
+    begin
+      if (vItems.Count > 0) and (vSize + ASize > cBatchSize) then
+        Flush;
+      if (vFolders.Count = 0) or (Pointer(vFolders[vFolders.Count - 1]) <> Pointer(AItem.ParentGroup)) then begin
+        vFolders.Add(AItem.ParentGroup);
+        vGroups.Add(TStringList.Create);
+      end;
+      TStringList(vGroups[vGroups.Count - 1]).Add(AItem.Name);
+      AddFiles(AItem);
+      Inc(vSize, ASize);
+    end;
+
+
+    procedure AddFolder(AFolder :TCmpFolder);
+    var
+      I, J, vCount :Integer;
+      vItem :TCmpFileItem;
+      vNeed, vWhole :Int64;
+      vOk :Boolean;
+      vRest :array of TCmpFolder;
+    begin
+      vCount := 0;
+      SetLength(vRest, AFolder.Count);
+      for I := 0 to AFolder.Count - 1 do begin
+        vItem := AFolder[I];
+        if vItem.NeedRead then
+          AddToBatch(vItem, GetSize(vItem))
+        else
+        if vItem.Subs <> nil then begin
+          vNeed := 0;
+          if not GetNeeded(vItem.Subs, vNeed) then
+            Continue;
+          vWhole := 0;
+          vOk := True;
+          for J := 0 to 1 do
+            vOk := vOk and FSources[J].CanExtractWhole(vItem.Subs.GetFolder(J), vWhole);
+          { Not if it is too big, or too much of it is not needed }
+          if vOk and (vWhole <= cBatchSize) and (vWhole <= vNeed * 2 + cExtraSize) then
+            AddToBatch(vItem, vWhole)
+          else begin
+            vRest[vCount] := vItem.Subs;
+            Inc(vCount);
+          end;
+        end;
+      end;
+      for I := 0 to vCount - 1 do
+        AddFolder(vRest[I]);
+    end;
+
+  var
+    I :Integer;
+  begin
+    vGroups := nil; vFolders := nil; vItems := nil;
+    try
+      vGroups := TObjList.Create;
+      vFolders := TExList.Create;
+      vItems := TExList.Create;
+      vSize := 0;
+
+      ClearMarks(FResults);
+      for I := 0 to AList.Count - 1 do
+        MarkItem(AList.Objects[I] as TCmpFileItem);
+
+      { Every next pass extracts at least one folder separately, see NeedRetry }
+      repeat
+        vRetry := False;
+        AddFolder(FResults);
+        if vItems.Count > 0 then
+          Flush;
+      until not vRetry;
+
+    finally
+      FreeObj(vItems);
+      FreeObj(vFolders);
+      if vGroups <> nil then
+        vGroups.FreeAll;
+      FreeObj(vGroups);
+    end;
+  end;
+
+
   procedure TComparator.CompareFilesContents(const ABaseFolder :TString; AList :TStringList);
   var
     vCompareCRC :Boolean;
@@ -999,7 +1581,6 @@ interface
     procedure CompareFile(AItem :TCmpFileItem);
     var
       I :Integer;
-      vFileName1, vFileName2 :TString;
     begin
       if not AItem.BothAttr(faPresent) then
         Exit;
@@ -1022,19 +1603,7 @@ interface
           else
             FCurFile := Copy(AItem.GetFullFileName(0), vBaseLen + 1, MaxInt);
 
-          if SafeCheck(FLast) or (AItem.Size[0] > 1*1024*1024) then
-            UpdateProgress2(0);
-
-          vFileName1 := RealFileName(AItem, 0);
-          vFileName2 := RealFileName(AItem, 1);
-
-          if CompareContents(vFileName1, vFileName2, AItem) then
-            AItem.Content := ccSame
-          else
-            AItem.Content := ccDiff;
-
-          Inc(FFiles);
-          Inc(FSize, AItem.Size[0]);
+          CompareItem(AItem);
         end;
 
       end;
@@ -1050,7 +1619,7 @@ interface
     begin
       if not AItem.BothAttr(faPresent) then
         Exit;
-      if not AItem.HasAttr(faDirectory) and NeedCompareFiles(AItem) then begin
+      if not AItem.HasAttr(faDirectory) and NeedCompareFiles(AItem) and CanReadItem(AItem) then begin
         Inc(ACount);
         Inc(ASize, AItem.Size[0]);
       end;
@@ -1078,8 +1647,11 @@ interface
 
       try
         FFiles := 0; FSize := 0;
-        for I := 0 to AList.Count - 1 do
-          CompareFile(AList.Objects[I] as TCmpFileItem);
+        if HasArchive and not vCompareCRC then
+          CompareArchives(AList)
+        else
+          for I := 0 to AList.Count - 1 do
+            CompareFile(AList.Objects[I] as TCmpFileItem);
       except
         on E :ECtrlBreak do
           {Nothing};

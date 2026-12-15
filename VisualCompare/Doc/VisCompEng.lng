@@ -152,3 +152,8 @@
 
 "OK"
 "Cancel"
+
+"Archi&ves, up to (M)"
+"Archive file size limit must be a number of megabytes, 0 - any size"
+"The plugin of the panel did not extract the files"
+"The plugin of the panel did not open the folder:\n%s"
