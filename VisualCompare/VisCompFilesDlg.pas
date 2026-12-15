@@ -1389,7 +1389,7 @@ interface
   procedure TFilesDlg.CompareCurrent(AForcePrompt :Boolean);
   var
     vItem :TCmpFileItem;
-    vCmd, vParam :TString;
+    vCmd, vParam, vFile1, vFile2 :TString;
   begin
     if not FComp.CanCompareContents then
       begin Beep; Exit; end;
@@ -1409,15 +1409,20 @@ interface
         WriteSetup;
       end;
 
+      vFile1 := FComp.RealFileName(vItem, 0);
+      vFile2 := FComp.RealFileName(vItem, 1);
+      if (vFile1 = '') or (vFile2 = '') then
+        begin Beep; Exit; end;
+
       if StrEqual(optCompareCmd, cPlugMenuPrefix + ':') then begin
         CompareTextsEx(
-          FComp.RealFileName(vItem, 0),
-          FComp.RealFileName(vItem, 1),
+          vFile1,
+          vFile2,
           FComp.ViewFileName(vItem, 0),
           FComp.ViewFileName(vItem, 1));
       end else
       begin
-        vParam := '"' + FComp.RealFileName(vItem, 0) + '" "' + FComp.RealFileName(vItem, 1) + '"';
+        vParam := '"' + vFile1 + '" "' + vFile2 + '"';
         ShellOpen(0, optCompareCmd, vParam);
       end;
     end else
@@ -1430,19 +1435,25 @@ interface
     vItem :TCmpFileItem;
     vVer :Integer;
     vSave :THandle;
+    vFileName :TString;
   begin
     vItem := GetCurrentItem;
     vVer := GetCurSide;
     if (vItem <> nil) and (vVer <> -1) and (faPresent and vItem.Attr[vVer] <> 0) and not vItem.IsFolder then begin
 
-      if not FComp.CanGetFile(vVer) then
+      { Files in archives can be viewed, but not edited }
+      if not FComp.CanGetFile(vVer) and (AEdit or not FComp.CanReadFile(vVer)) then
+        begin Beep; Exit; end;
+
+      vFileName := FComp.RealFileName(vItem, vVer);
+      if vFileName = '' then
         begin Beep; Exit; end;
 
       { Глючит, если в процессе просмотра/редактирования файла изменить размер консоли...}
       SendMsg(DM_ShowDialog, 0, 0);
       vSave := FARAPI.SaveScreen(0, 0, -1, -1);
       try
-        FarEditOrView(FComp.RealFileName(vItem, vVer), AEdit, EF_ENABLE_F6);
+        FarEditOrView(vFileName, AEdit, IntIf(FComp.CanGetFile(vVer), EF_ENABLE_F6, 0));
 
         if FComp.UpdateItemInfo(vItem) then
           UpdateFolderDidgets(FComp.Results);
@@ -1504,7 +1515,7 @@ interface
 
         vSide := FarPanelGetSide;
 
-        if vItem.ParentGroup.Folder1 <> '' then
+        if (vItem.ParentGroup.Folder1 <> '') and FComp.CanGetFile(0) then
           {!!!}
           if JumpToFile( vSide = 0, AddFileName(vItem.ParentGroup.Folder1, vName) ) then
             if FSelectedCount[0] > 0 then begin
@@ -1512,7 +1523,7 @@ interface
               FarPanelSetSelectedItems( vSide = 0, vSelected);
             end;
 
-        if vItem.ParentGroup.Folder2 <> '' then
+        if (vItem.ParentGroup.Folder2 <> '') and FComp.CanGetFile(1) then
           {!!!}
           if JumpToFile( vSide <> 0, AddFileName(vItem.ParentGroup.Folder2, vName) ) then
             if FSelectedCount[1] > 0 then begin

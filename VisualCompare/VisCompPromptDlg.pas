@@ -46,7 +46,9 @@ interface
     IdChkContents   = 11;
     IdChkAsText     = 12;
     IdSetup         = 13;
-    IdCancel        = 16;
+    IdChkArchives   = 14;
+    IdEdtArcSize    = 15;
+    IdCancel        = 18;
 
 
   type
@@ -115,6 +117,9 @@ interface
 
         NewItemApi(DI_Button,   DX-8 - StrLen(vStr),  10, -1, -1, DIF_BTNNOCLOSE, vStr ),
 
+        NewItemApi(DI_CHECKBOX, vX2+2, 11, 25,    -1,   0, GetMsg(strCompareArchives)),
+        NewItemApi(DI_FixEdit,  DX-11, 11,  5,    -1,   0),
+
         NewItemApi(DI_Text,      0, DY-4, -1, -1, DIF_SEPARATOR),
         NewItemApi(DI_DefButton, 0, DY-3, -1, -1, DIF_CENTERGROUP, GetMsg(strOk) ),
         NewItemApi(DI_Button,    0, DY-3, -1, -1, DIF_CENTERGROUP, GetMsg(strCancel) )
@@ -134,12 +139,17 @@ interface
     SetChecked(IdChkSkipOrphan, optNoScanOrphan);
     SetChecked(IdChkContents,   optScanContents);
     SetChecked(IdChkAsText,     optCompareAsText);
+    SetChecked(IdChkArchives,   optScanArchives);
+    SetText(IdEdtArcSize, Int2Str(optArchiveSizeLimit));
     
     EnableControls;
   end;
 
 
   function TCompareDlg.CloseDialog(ItemID :Integer) :Boolean; {override;}
+  var
+    vStr :TString;
+    vLimit :Integer;
   begin
     if (ItemID <> -1) and (ItemID <> IdCancel) then begin
       FFolder1 := Trim(GetText(IdEdtFolder1));
@@ -149,6 +159,11 @@ interface
       if not IsFullFilePath(FFolder2) and not IsSpecialPath(FFolder2) then
         AppErrorIdFmt(strInvalidPath, [FFolder2]);
 
+      vStr := Trim(GetText(IdEdtArcSize));
+      vLimit := 0;
+      if (vStr <> '') and (not TryStrToInt(vStr, vLimit) or (vLimit < 0)) then
+        AppErrorId(strErrArchiveLimit);
+
       optScanFileMask := Trim(GetText(IdEdtMask));
 
       optScanRecursive := GetChecked(IdChkRecursive);
@@ -156,6 +171,8 @@ interface
       optNoScanOrphan  := GetChecked(IdChkSkipOrphan);
       optScanContents  := GetChecked(IdChkContents);
       optCompareAsText := GetChecked(IdChkAsText);
+      optScanArchives  := GetChecked(IdChkArchives);
+      optArchiveSizeLimit := vLimit;
     end;
     Result := True;
   end;
@@ -165,6 +182,8 @@ interface
   begin
     SendMsg(DM_ENABLE, IdChkAsText, Byte(GetChecked(IdChkContents)));
     SendMsg(DM_ENABLE, IdSetup, Byte(GetChecked(IdChkContents) and GetChecked(IdChkAsText)));
+    SendMsg(DM_ENABLE, IdChkArchives, Byte(GetChecked(IdChkContents)));
+    SendMsg(DM_ENABLE, IdEdtArcSize, Byte(GetChecked(IdChkContents) and GetChecked(IdChkArchives)));
   end;
 
 
@@ -219,7 +238,7 @@ interface
     Result := 1;
     case Msg of
       DN_BTNCLICK:
-        if Param1 in [IdChkContents, IdChkAsText] then
+        if Param1 in [IdChkContents, IdChkAsText, IdChkArchives] then
           EnableControls
         else
         if Param1 = IdSetup then

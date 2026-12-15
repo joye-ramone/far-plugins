@@ -178,7 +178,13 @@ interface
       strSkipAllBut,
 
       strOk,
-      strCancel
+      strCancel,
+
+      { At the end: old .lng files stay usable }
+      strCompareArchives,
+      strErrArchiveLimit,
+      strErrReadPanel,
+      strErrReadFolder
     );
 
 
@@ -235,6 +241,8 @@ interface
     optNoScanOrphan        :Boolean = True;
     optScanContents        :Boolean = True;   { —равнивать содержимое }
     optCompareAsText       :Boolean = False;  { ...как текст (по возможности) }
+    optScanArchives        :Boolean = True;   { Also compare contents of files in archives... }
+    optArchiveSizeLimit    :Integer = 10;     { ...up to this size, MB. 0 - any size }
     optScanFileMask        :TString = '*.*';
 
     optShowFilesInFolders  :Boolean = True;
@@ -393,6 +401,8 @@ interface
           LogValue('NoScanOrphan', optNoScanOrphan);
           LogValue('ScanContents', optScanContents);
           LogValue('CompareAsText', optCompareAsText);
+          LogValue('ScanArchives', optScanArchives);
+          IntValue('ArchiveSizeLimit', optArchiveSizeLimit);
           StrValue('ScanFileMask', optScanFileMask);
 
           LogValue('ShowFilesInFolders', optShowFilesInFolders);
