@@ -1974,7 +1974,7 @@ interface
   procedure GotoPanel(Another :Boolean);
   begin
     if Another then
-      FarPostMacro('Tab');
+      FarPostMacro(FarKeyToMacro('Tab'));  { Far 3 macros are Lua: a bare 'Tab' is a syntax error }
   end;
 
 
