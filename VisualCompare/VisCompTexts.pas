@@ -36,6 +36,10 @@ interface
     cStrBegFactor  = 8;   // 8..4..2..1
     cStrMinFactor  = 1;
 
+    { Limit of search steps for one pair of lines. Lines of normal length never reach it, for very long }
+    { ones (minified files) the rest of the line is shown as different, else the search takes minutes }
+    cRowMaxSteps   = 20000000;
+
 //  cStrBegFactor  = 12;  // 12..6..3
 //  cStrMinFactor  = 3;
 
@@ -137,6 +141,7 @@ interface
       FDiff2 :TBits;
 
      {$ifdef bFastCompareRow}
+      FSteps :Integer;
       FUpStr1, FUpStr2 :PTChar;
       FIndexes1, FIndexes2 :TIntList;
 
@@ -154,6 +159,7 @@ interface
   function CharIsSpace(AChr :TChar) :Boolean;
   function CharIsCRLF(AChr :TChar) :Boolean;
   function GetTextDiffs(const AName1, AName2 :TString) :TTextDiff;
+  function LoadTextStr(const AFileName :TString; AForceFormat :TStrFileFormat; var AFormat :TStrFileFormat) :TString;
 
 {******************************************************************************}
 {******************************} implementation {******************************}
@@ -257,6 +263,156 @@ interface
   end;
 
  {-----------------------------------------------------------------------------}
+
+  { True if the text has non-ASCII characters and all of them are valid UTF-8. }
+  { Text in an ANSI or OEM code page practically never looks like that }
+  function IsUTF8Text(const AStr :TAnsiStr) :Boolean;
+  const
+    cHighBits = $80808080;
+  type
+    PTwoDWords = ^TTwoDWords;
+    TTwoDWords = array[0..1] of DWORD;
+  var
+    vPtr, vEnd :PAnsiChar;
+    vChr, vNext, vMin, vMax :Byte;
+    vCount :Integer;
+  begin
+    Result := False;
+    vPtr := PAnsiChar(AStr);
+    vEnd := vPtr + Length(AStr);
+    while vPtr < vEnd do begin
+      { Plain ASCII, 8 bytes at once }
+      while (vEnd - vPtr >= 8) and ((PTwoDWords(vPtr)[0] or PTwoDWords(vPtr)[1]) and cHighBits = 0) do
+        Inc(vPtr, 8);
+      if vPtr = vEnd then
+        Break;
+
+      vChr := Byte(vPtr^);
+      Inc(vPtr);
+      if vChr < $80 then
+        Continue;
+
+      vMin := $80; vMax := $BF;
+      case vChr of
+        $C2..$DF: vCount := 1;
+        $E0..$EF: begin
+          vCount := 2;
+          if vChr = $E0 then
+            vMin := $A0  { Overlong }
+          else
+          if vChr = $ED then
+            vMax := $9F; { Surrogates }
+        end;
+        $F0..$F4: begin
+          vCount := 3;
+          if vChr = $F0 then
+            vMin := $90
+          else
+          if vChr = $F4 then
+            vMax := $8F;
+        end;
+      else
+        begin
+          Result := False;
+          Exit;
+        end;
+      end;
+
+      while vCount > 0 do begin
+        vNext := 0;
+        if vPtr < vEnd then
+          vNext := Byte(vPtr^);
+        if (vNext < vMin) or (vNext > vMax) then begin
+          Result := False;
+          Exit;
+        end;
+        vMin := $80; vMax := $BF;
+        Inc(vPtr);
+        Dec(vCount);
+      end;
+      Result := True;
+    end;
+  end;
+
+
+  { Reads a text file. sffAuto: by BOM, then UTF-8 without BOM, then the default code page. }
+  { AFormat returns the format in use }
+  function LoadTextStr(const AFileName :TString; AForceFormat :TStrFileFormat; var AFormat :TStrFileFormat) :TString;
+
+    function LocHasBOM(const AStr :TAnsiStr; AFmt :TStrFileFormat) :Boolean;
+    begin
+      Result := False;
+      if AFmt = sffUnicode then
+        Result := (Length(AStr) >= 2) and (Byte(AStr[1]) = $FF) and (Byte(AStr[2]) = $FE)
+      else
+      if AFmt = sffUTF8 then
+        Result := (Length(AStr) >= 3) and (Byte(AStr[1]) = $EF) and (Byte(AStr[2]) = $BB) and (Byte(AStr[3]) = $BF);
+    end;
+
+  var
+    vFile :THandle;
+    vSize :Integer;
+    vData :TAnsiStr;
+    vWide :TWideStr;
+  begin
+    Result := '';
+    vData := '';
+
+    vFile := FileOpen(AFileName, fmOpenRead or fmShareDenyWrite);
+    if vFile = INVALID_HANDLE_VALUE then
+      ApiCheck(False);
+    try
+      vSize := GetFileSize(vFile, nil);
+      if vSize > 0 then begin
+        SetString(vData, nil, vSize);
+        vSize := FileRead(vFile, PAnsiChar(vData)^, vSize);
+        if vSize < 0 then
+          ApiCheck(False);
+        if vSize < Length(vData) then
+          SetLength(vData, vSize);
+      end;
+    finally
+      FileClose(vFile);
+    end;
+
+    AFormat := AForceFormat;
+    if AFormat = sffAuto then begin
+      if LocHasBOM(vData, sffUnicode) then
+        AFormat := sffUnicode
+      else
+      if LocHasBOM(vData, sffUTF8) or IsUTF8Text(vData) then
+        AFormat := sffUTF8
+      else
+        AFormat := optDefaultFormat;
+    end;
+
+    if vData = '' then
+      Exit;
+
+    if LocHasBOM(vData, AFormat) then
+      Delete(vData, 1, IntIf(AFormat = sffUnicode, 2, 3));
+
+    case AFormat of
+      sffUnicode: begin
+        vSize := Length(vData);
+        if Odd(vSize) then
+          vData := vData + #0;
+        SetString(vWide, nil, (vSize + 1) div 2);
+        if vSize > 0 then
+          Move(PAnsiChar(vData)^, PWideChar(vWide)^, Length(vData));
+        Result := vWide;
+      end;
+      sffUTF8:
+        Result := UTF8ToWide(vData);
+    else
+      if AFormat = sffOEM then
+        OemToCharBuffA(PAnsiChar(vData), PAnsiChar(vData), Length(vData));
+      Result := TString(vData);
+    end;
+  end;
+
+
+ {-----------------------------------------------------------------------------}
  { TText                                                                       }
  {-----------------------------------------------------------------------------}
 
@@ -279,14 +435,7 @@ interface
   var
     vStr :TString;
   begin
-    FFormat := AForceFormat;
-    if FFormat = sffAuto then begin
-      FFormat := StrDetectFormat(FName);
-      if FFormat = sffAnsi then
-        FFormat := optDefaultFormat;
-    end;
-
-    vStr := StrFromFile(FName, FFormat, AForceFormat = sffAuto);
+    vStr := LoadTextStr(FName, AForceFormat, FFormat);
 
     FWasZero := StrZeroToSpace(vStr);
 
@@ -1162,6 +1311,9 @@ interface
             while True do begin
               if vPos >= AEndPos then
                 Break;
+              Inc(FSteps);
+              if FSteps > cRowMaxSteps then
+                Break;
               if ABaseDelta + vPos - ABegPos >= vBest then
                 Break; { Лучше уже не будет... }
 
@@ -1200,6 +1352,8 @@ interface
         I :Integer;
       begin
         Result := False;
+        if FSteps > cRowMaxSteps then
+          Exit;
 
         vAPos1 := AStr1 - AAStr1;
         vAPos2 := AStr2 - AAStr2;
@@ -1208,6 +1362,9 @@ interface
         for I := 0 to IntMin(AEndStr1 - AStr1, AEndStr2 - AStr2) - 1 do begin
           if I > vBest then
             Break; { Лучше уже не будет... }
+          if FSteps > cRowMaxSteps then
+            Break;
+          Inc(FSteps);
           if AStr1 + I < AEndStr1 then
             LocFind( 0, I, vAPos1 + I, (FUpStr1 + vAPos1 + I)^, TRowIndex(FIndexes2), vAPos2 + I, AEndStr2 - AAStr2 );
           if AStr2 + I < AEndStr2 then
@@ -1339,6 +1496,7 @@ interface
     LocCompareRowBreak(vLen1, vLen2);
 
    {$ifdef bFastCompareRow}
+    FSteps := 0;
     Reindex(AAStr1, vLen1, FUpStr1, FIndexes1);
     Reindex(AAStr2, vLen2, FUpStr2, FIndexes2);
    {$endif bFastCompareRow}

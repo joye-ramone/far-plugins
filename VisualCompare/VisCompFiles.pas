@@ -244,6 +244,7 @@ interface
 
   const
     cTmpBufSize = 1 * 1024 * 1024;
+    cMaxTextSize = 512 * 1024 * 1024;  { Larger files are not loaded as text, even without a limit in the options }
 
   var
     vTmpBuf1 :Pointer;
@@ -1118,10 +1119,12 @@ interface
 
   function TComparator.CompareContents(const AFileName1, AFileName2 :TString; AItem :TCmpFileItem) :Boolean;
   begin
-    if optCompareAsText and ((optTextFileSizeLimit = 0) or ((AItem.Size[0] < optTextFileSizeLimit) and (AItem.Size[1] < optTextFileSizeLimit))) then
-      Result := CompareContentsText(AFileName1, AFileName2)
-    else
-      Result := CompareContentsBin(AFileName1, AFileName2);
+    { Same bytes - same text, and this check is several times faster }
+    Result := (AItem.Size[0] = AItem.Size[1]) and CompareContentsBin(AFileName1, AFileName2);
+    if not Result and optCompareAsText and (AItem.Size[0] < cMaxTextSize) and (AItem.Size[1] < cMaxTextSize) and
+      ((optTextFileSizeLimit = 0) or ((AItem.Size[0] < optTextFileSizeLimit) and (AItem.Size[1] < optTextFileSizeLimit)))
+    then
+      Result := CompareContentsText(AFileName1, AFileName2);
   end;
 
 
@@ -1160,15 +1163,16 @@ interface
   var
     vStr1, vStr2 :TString;
     vFile1, vFile2 :TText;
+    vFormat :TStrFileFormat;
   begin
 //  TraceF('CompareTxt: %s <-> %s', [ AFileName1, AFileName2 ]);
 
     vFile1 := nil; vFile2 := nil;
     try
-      vStr1 := StrFromFile(AFileName1, optDefaultFormat);
-      vStr2 := StrFromFile(AFileName2, optDefaultFormat);
+      vStr1 := LoadTextStr(AFileName1, sffAuto, vFormat);
+      vStr2 := LoadTextStr(AFileName2, sffAuto, vFormat);
 
-      if (ChrPos(#0, vStr1) > 0) or (ChrPos(#0, vStr1) > 0) then begin
+      if (ChrPos(#0, vStr1) > 0) or (ChrPos(#0, vStr2) > 0) then begin
         { Сравниваем как двоичные файлы }
         Result := vStr1 = vStr2;
         Exit;
@@ -1218,6 +1222,8 @@ interface
 
       vLast := GetTickCount;
       vFileSize := FileSize(vFile1);
+      if FileSize(vFile2) <> vFileSize then
+        Exit;
       vRestSize := vFileSize;
       while vRestSize > 0 do begin
 
