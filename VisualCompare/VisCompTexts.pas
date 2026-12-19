@@ -65,19 +65,60 @@ interface
       constructor CreateStr(const AStr :TString; ADummy :Integer);
       procedure LoadFile(AForceFormat :TStrFileFormat);
 
+      { Writes the text in the format of the file. A copy of the old file is kept, see BackupFile }
+      procedure SaveFile;
+      { False if another program has changed the file after it was loaded }
+      function IsSameOnDisk :Boolean;
+
     private
       FName     :TString;
       FViewName :TString;
       FFormat   :TStrFileFormat;
       FWasZero  :Boolean;
 
+      FRaw      :TAnsiStr;   { Contents of the file }
+      FHasBOM   :Boolean;
+      FExact    :Integer;    { 1 - the text can be written back without any difference, 0 - cannot, -1 - not checked }
+      FVersion  :Integer;    { Number of merged changes, less the undone ones }
+      FSaved    :Integer;    { FVersion of the file on disk, -1 - cannot be reached with Undo }
+
       procedure StrToText(const AStr :TString);
+      function TextToStr :TString;
+      function IsExact :Boolean;
+      function IsAscii :Boolean;
+      function GetLineEnd :TString;
+      function GetChanged :Boolean;
+      procedure ReplaceRows(AIndex, ACount :Integer; ARows :TStrList);
 
     public
       property Name :TString read FName;
       property ViewName :TString read FViewName write FViewName;
       property Format :TStrFileFormat read FFormat;
+      property Changed :Boolean read GetChanged;
     end;
+
+
+    { What to put back to undo one merged change }
+    TTextUndo = class(TBasis)
+    public
+      constructor Create; override;
+      destructor Destroy; override;
+
+    private
+      FSide    :Integer;
+      FIndex   :Integer;
+      FCount   :Integer;     { Rows to replace... }
+      FRows    :TStrList;    { ...with these }
+      FFormat  :TStrFileFormat;
+      FHasBOM  :Boolean;
+    end;
+
+    TMergeResult = (
+      mrOk,
+      mrNothing,     { No difference in this row }
+      mrNotExact,    { One of the files cannot be written back as it was: binary, or another code page }
+      mrCodePage     { The code page of the file has no such characters }
+    );
 
     TStrCompareRes = (
       scrEqual,      { Строки совпадают }
@@ -94,11 +135,23 @@ interface
       procedure Optimization;
       procedure ReloadAndCompare;
 
+      { Copies the block of different rows around ARow to the other text. Nothing is written to the file }
+      function MergeChange(ARow, ATo :Integer; var ABadSide :Integer) :TMergeResult;
+      function UndoChange :Boolean;
+      procedure ClearUndo;
+      function IsChanged :Boolean;
+      { Index of the last merged or undone place }
+      function GetMergedRow :Integer;
+
       function GetRowDiff(I :Integer) :TRowDiff;
 
     private
       FDiff   :TExList;
       FText   :TTextsPair;
+
+      FUndo       :TObjList;
+      FMergedSide :Integer;
+      FMergedRow  :Integer;
 
      {$ifdef bFastCompare}
       FTextCRCs1, FTextCRCs2 :TIntList;
@@ -166,6 +219,8 @@ interface
 {******************************************************************************}
 
   uses
+    MixWinUtils,
+    VisCompBackup,
     MixDebug;
 
 
@@ -335,9 +390,112 @@ interface
   end;
 
 
-  { Reads a text file. sffAuto: by BOM, then UTF-8 without BOM, then the default code page. }
-  { AFormat returns the format in use }
-  function LoadTextStr(const AFileName :TString; AForceFormat :TStrFileFormat; var AFormat :TStrFileFormat) :TString;
+  function ReadFileData(const AFileName :TString) :TAnsiStr;
+  var
+    vFile :THandle;
+    vSize :Integer;
+  begin
+    Result := '';
+    vFile := FileOpen(AFileName, fmOpenRead or fmShareDenyWrite);
+    if vFile = INVALID_HANDLE_VALUE then
+      ApiCheck(False);
+    try
+      vSize := GetFileSize(vFile, nil);
+      if vSize > 0 then begin
+        SetString(Result, nil, vSize);
+        vSize := FileRead(vFile, PAnsiChar(Result)^, vSize);
+        if vSize < 0 then
+          ApiCheck(False);
+        if vSize < Length(Result) then
+          SetLength(Result, vSize);
+      end;
+    finally
+      FileClose(vFile);
+    end;
+  end;
+
+
+  function SameData(const AStr1, AStr2 :TAnsiStr) :Boolean;
+  begin
+    Result := (Length(AStr1) = Length(AStr2)) and (CompareMem(PAnsiChar(AStr1), PAnsiChar(AStr2), Length(AStr1)) = 0);
+  end;
+
+
+  { Without BOM }
+  function DecodeData(const AData :TAnsiStr; AFormat :TStrFileFormat) :TString;
+  var
+    vLen, vCodePage :Integer;
+    vWide :TWideStr;
+  begin
+    Result := '';
+    if AData = '' then
+      Exit;
+    case AFormat of
+      sffUnicode: begin
+        vLen := (Length(AData) + 1) div 2;
+        SetLength(vWide, vLen);
+        vWide[vLen] := #0;
+        Move(PAnsiChar(AData)^, PWideChar(vWide)^, Length(AData));
+        Result := vWide;
+      end;
+      sffUTF8:
+        Result := UTF8ToWide(AData);
+    else
+      vCodePage := IntIf(AFormat = sffOEM, CP_OEMCP, CP_ACP);
+      vLen := MultiByteToWideChar(vCodePage, 0, PAnsiChar(AData), Length(AData), nil, 0);
+      if vLen > 0 then begin
+        SetLength(vWide, vLen);
+        MultiByteToWideChar(vCodePage, 0, PAnsiChar(AData), Length(AData), PWideChar(vWide), vLen);
+        Result := vWide;
+      end;
+    end;
+  end;
+
+
+  { Characters that the code page does not have are replaced: compare with DecodeData }
+  function EncodeData(const AStr :TString; AFormat :TStrFileFormat; AHasBOM :Boolean) :TAnsiStr;
+  const
+    cBOM :array[0..4] of Byte = ($FF, $FE, $EF, $BB, $BF);
+  var
+    vLen, vBom, vCodePage :Integer;
+    vWide :TWideStr;
+  begin
+    vWide := AStr;
+
+    vBom := 0;
+    if AHasBOM then
+      if AFormat = sffUnicode then
+        vBom := 2
+      else
+      if AFormat = sffUTF8 then
+        vBom := 3;
+
+    vCodePage := CP_ACP;
+    if AFormat = sffUTF8 then
+      vCodePage := CP_UTF8
+    else
+    if AFormat = sffOEM then
+      vCodePage := CP_OEMCP;
+
+    vLen := 0;
+    if vWide <> '' then
+      if AFormat = sffUnicode then
+        vLen := Length(vWide) * 2
+      else
+        vLen := WideCharToMultiByte(vCodePage, 0, PWideChar(vWide), Length(vWide), nil, 0, nil, nil);
+
+    SetLength(Result, vBom + vLen);
+    if vBom > 0 then
+      Move(cBOM[IntIf(vBom = 2, 0, 2)], PAnsiChar(Result)^, vBom);
+    if vLen > 0 then
+      if AFormat = sffUnicode then
+        Move(PWideChar(vWide)^, (PAnsiChar(Result) + vBom)^, vLen)
+      else
+        WideCharToMultiByte(vCodePage, 0, PWideChar(vWide), Length(vWide), PAnsiChar(Result) + vBom, vLen, nil, nil);
+  end;
+
+
+  function LoadTextData(var AData :TAnsiStr; AForceFormat :TStrFileFormat; var AFormat :TStrFileFormat; var AHasBOM :Boolean) :TString;
 
     function LocHasBOM(const AStr :TAnsiStr; AFmt :TStrFileFormat) :Boolean;
     begin
@@ -349,66 +507,35 @@ interface
         Result := (Length(AStr) >= 3) and (Byte(AStr[1]) = $EF) and (Byte(AStr[2]) = $BB) and (Byte(AStr[3]) = $BF);
     end;
 
-  var
-    vFile :THandle;
-    vSize :Integer;
-    vData :TAnsiStr;
-    vWide :TWideStr;
   begin
-    Result := '';
-    vData := '';
-
-    vFile := FileOpen(AFileName, fmOpenRead or fmShareDenyWrite);
-    if vFile = INVALID_HANDLE_VALUE then
-      ApiCheck(False);
-    try
-      vSize := GetFileSize(vFile, nil);
-      if vSize > 0 then begin
-        SetString(vData, nil, vSize);
-        vSize := FileRead(vFile, PAnsiChar(vData)^, vSize);
-        if vSize < 0 then
-          ApiCheck(False);
-        if vSize < Length(vData) then
-          SetLength(vData, vSize);
-      end;
-    finally
-      FileClose(vFile);
-    end;
-
     AFormat := AForceFormat;
     if AFormat = sffAuto then begin
-      if LocHasBOM(vData, sffUnicode) then
+      if LocHasBOM(AData, sffUnicode) then
         AFormat := sffUnicode
       else
-      if LocHasBOM(vData, sffUTF8) or IsUTF8Text(vData) then
+      if LocHasBOM(AData, sffUTF8) or IsUTF8Text(AData) then
         AFormat := sffUTF8
       else
         AFormat := optDefaultFormat;
     end;
 
-    if vData = '' then
-      Exit;
-
-    if LocHasBOM(vData, AFormat) then
-      Delete(vData, 1, IntIf(AFormat = sffUnicode, 2, 3));
-
-    case AFormat of
-      sffUnicode: begin
-        vSize := Length(vData);
-        if Odd(vSize) then
-          vData := vData + #0;
-        SetString(vWide, nil, (vSize + 1) div 2);
-        if vSize > 0 then
-          Move(PAnsiChar(vData)^, PWideChar(vWide)^, Length(vData));
-        Result := vWide;
-      end;
-      sffUTF8:
-        Result := UTF8ToWide(vData);
+    AHasBOM := LocHasBOM(AData, AFormat);
+    if AHasBOM then
+      Result := DecodeData(Copy(AData, IntIf(AFormat = sffUnicode, 3, 4), MaxInt), AFormat)
     else
-      if AFormat = sffOEM then
-        OemToCharBuffA(PAnsiChar(vData), PAnsiChar(vData), Length(vData));
-      Result := TString(vData);
-    end;
+      Result := DecodeData(AData, AFormat);
+  end;
+
+
+  { Reads a text file. sffAuto: by BOM, then UTF-8 without BOM, then the default code page. }
+  { AFormat returns the format in use }
+  function LoadTextStr(const AFileName :TString; AForceFormat :TStrFileFormat; var AFormat :TStrFileFormat) :TString;
+  var
+    vData :TAnsiStr;
+    vHasBOM :Boolean;
+  begin
+    vData := ReadFileData(AFileName);
+    Result := LoadTextData(vData, AForceFormat, AFormat, vHasBOM);
   end;
 
 
@@ -435,11 +562,205 @@ interface
   var
     vStr :TString;
   begin
-    vStr := LoadTextStr(FName, AForceFormat, FFormat);
+    FRaw := ReadFileData(FName);
+    vStr := LoadTextData(FRaw, AForceFormat, FFormat, FHasBOM);
 
     FWasZero := StrZeroToSpace(vStr);
 
     StrToText(vStr);
+
+    FExact := -1;
+    FVersion := 0;
+    FSaved := 0;
+  end;
+
+
+  function TText.TextToStr :TString;
+  var
+    I, vLen, vPos :Integer;
+    vRow :PTString;
+  begin
+    vLen := 0;
+    for I := 0 to Count - 1 do
+      Inc(vLen, Length(PStrings[I]^));
+    SetLength(Result, vLen);
+    vPos := 1;
+    for I := 0 to Count - 1 do begin
+      vRow := PStrings[I];
+      if vRow^ <> '' then begin
+        System.Move(vRow^[1], Result[vPos], Length(vRow^) * SizeOf(TChar));
+        Inc(vPos, Length(vRow^));
+      end;
+    end;
+  end;
+
+
+  function TText.IsExact :Boolean;
+  begin
+    if FExact = -1 then
+      FExact := IntIf(not FWasZero and SameData(EncodeData(TextToStr, FFormat, FHasBOM), FRaw), 1, 0);
+    Result := FExact = 1;
+  end;
+
+
+  function StrIsAscii(const AStr :TString) :Boolean;
+  var
+    I :Integer;
+  begin
+    Result := False;
+    for I := 1 to Length(AStr) do
+      if AStr[I] >= #$80 then
+        Exit;
+    Result := True;
+  end;
+
+
+  function TText.IsAscii :Boolean;
+  var
+    I :Integer;
+  begin
+    Result := False;
+    for I := 0 to Count - 1 do
+      if not StrIsAscii(PStrings[I]^) then
+        Exit;
+    Result := True;
+  end;
+
+
+  function GetRowEnd(const AStr :TString) :TString;
+  var
+    vLen :Integer;
+  begin
+    vLen := Length(AStr);
+    while (vLen > 0) and CharIsCRLF(AStr[vLen]) do
+      Dec(vLen);
+    Result := Copy(AStr, vLen + 1, MaxInt);
+  end;
+
+
+  { The line ending that most of the rows have, '' - there are no line endings }
+  function TText.GetLineEnd :TString;
+  const
+    cEnds :array[0..2] of TString = (#13#10, #10, #13);
+  var
+    I, J, vBest :Integer;
+    vEnd :TString;
+    vCounts :array[0..2] of Integer;
+  begin
+    for J := 0 to 2 do
+      vCounts[J] := 0;
+    for I := 0 to Count - 1 do begin
+      vEnd := GetRowEnd(PStrings[I]^);
+      for J := 0 to 2 do
+        if vEnd = cEnds[J] then
+          Inc(vCounts[J]);
+    end;
+    vBest := 0;
+    for J := 1 to 2 do
+      if vCounts[J] > vCounts[vBest] then
+        vBest := J;
+    Result := '';
+    if vCounts[vBest] > 0 then
+      Result := cEnds[vBest];
+  end;
+
+
+  function TText.GetChanged :Boolean;
+  begin
+    Result := FVersion <> FSaved;
+  end;
+
+
+  procedure TText.ReplaceRows(AIndex, ACount :Integer; ARows :TStrList);
+  var
+    I :Integer;
+    vTail :TStrList;
+  begin
+    vTail := TStrList.Create;
+    try
+      for I := AIndex + ACount to Count - 1 do
+        vTail.Add(PStrings[I]^);
+      DeleteRange(AIndex, Count - AIndex);
+      for I := 0 to ARows.Count - 1 do
+        Add(ARows.PStrings[I]^);
+      for I := 0 to vTail.Count - 1 do
+        Add(vTail.PStrings[I]^);
+    finally
+      FreeObj(vTail);
+    end;
+  end;
+
+
+  function TText.IsSameOnDisk :Boolean;
+  begin
+    Result := WinFileExists(FName) and SameData(ReadFileData(FName), FRaw);
+  end;
+
+
+  procedure TText.SaveFile;
+  var
+    vData :TAnsiStr;
+    vCopy :TString;
+    vFile :THandle;
+    vPos, vPart :Integer;
+    vError :DWORD;
+  begin
+    vData := EncodeData(TextToStr, FFormat, FHasBOM);
+
+    { The same file is written, not a new one: its attributes, access rights and links stay }
+    vFile := CreateFile(PTChar(LongName(FName)), GENERIC_READ or GENERIC_WRITE, FILE_SHARE_READ, nil, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+    if vFile = INVALID_HANDLE_VALUE then
+      RaiseLastWin32Error;
+    FileClose(vFile);
+
+    vCopy := BackupFile(FName, vError);
+    if vCopy = '' then
+      AppError(GetMsgStr(strErrBackup) + #10 + SysErrorMessage(vError));
+
+    vFile := CreateFile(PTChar(LongName(FName)), GENERIC_READ or GENERIC_WRITE, FILE_SHARE_READ, nil, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+    if vFile = INVALID_HANDLE_VALUE then
+      RaiseLastWin32Error;
+
+    vError := 0;
+    vPos := 0;
+    while (vError = 0) and (vPos < Length(vData)) do begin
+      vPart := FileWrite(vFile, (PAnsiChar(vData) + vPos)^, Length(vData) - vPos);
+      if vPart <= 0 then begin
+        vError := GetLastError;
+        if vError = 0 then
+          vError := ERROR_WRITE_FAULT;
+      end else
+        Inc(vPos, vPart);
+    end;
+    if (vError = 0) and not (SetEndOfFile(vFile) and FlushFileBuffers(vFile)) then
+      vError := GetLastError;
+    FileClose(vFile);
+
+    if vError <> 0 then begin
+      CopyFile(PTChar(LongName(vCopy)), PTChar(LongName(FName)), False);
+      AppError(SysErrorMessage(vError));
+    end;
+
+    FRaw := vData;
+    FSaved := FVersion;
+  end;
+
+
+ {-----------------------------------------------------------------------------}
+ { TTextUndo                                                                   }
+ {-----------------------------------------------------------------------------}
+
+  constructor TTextUndo.Create; {override;}
+  begin
+    inherited Create;
+    FRows := TStrList.Create;
+  end;
+
+
+  destructor TTextUndo.Destroy; {override;}
+  begin
+    FreeObj(FRows);
+    inherited Destroy;
   end;
 
 
@@ -638,6 +959,7 @@ interface
     FText[0] := TText.CreateEx(AName1);
     FText[1] := TText.CreateEx(AName2);
     FDiff := TDiffList.Create;
+    FUndo := TObjList.Create;
    {$ifdef bFastCompare}
     FTextCRCs1 := TIntList.Create;
     FTextCRCs2 := TIntList.Create;
@@ -656,6 +978,9 @@ interface
     FreeObj(FIndexes1);
     FreeObj(FIndexes2);
    {$endif bFastCompare}
+    if FUndo <> nil then
+      FUndo.FreeAll;
+    FreeObj(FUndo);
     FreeObj(FText[0]);
     FreeObj(FText[1]);
     FreeObj(FDiff);
@@ -667,7 +992,210 @@ interface
   begin
     FText[0].LoadFile(FText[0].FFormat);
     FText[1].LoadFile(FText[1].FFormat);
+    ClearUndo;
     Compare;
+  end;
+
+
+  function TTextDiff.IsChanged :Boolean;
+  begin
+    Result := FText[0].Changed or FText[1].Changed;
+  end;
+
+
+  procedure TTextDiff.ClearUndo;
+  begin
+    FUndo.FreeAll;
+  end;
+
+
+  function TTextDiff.MergeChange(ARow, ATo :Integer; var ABadSide :Integer) :TMergeResult;
+  var
+    I, vFrom, vBeg, vEnd, vIndex, vFirst :Integer;
+    vCount :TRowsPair;
+    vSource, vDest :TText;
+    vUndo :TTextUndo;
+    vRows :TStrList;
+    vStr, vAll, vRowEnd, vLineEnd :TString;
+    vNewFormat :TStrFileFormat;
+    vNewBOM :Boolean;
+  begin
+    ABadSide := ATo;
+    Result := mrNothing;
+    if (ARow < 0) or (ARow >= DiffCount) or (CmpItems[ARow].FFlags = 0) then
+      Exit;
+
+    vFrom := 1 - ATo;
+    vSource := FText[vFrom];
+    vDest := FText[ATo];
+
+    vBeg := ARow;
+    while (vBeg > 0) and (CmpItems[vBeg - 1].FFlags <> 0) do
+      Dec(vBeg);
+    vEnd := ARow;
+    while (vEnd < DiffCount - 1) and (CmpItems[vEnd + 1].FFlags <> 0) do
+      Inc(vEnd);
+
+    { The rows of the block in both texts }
+    vFirst := -1; vIndex := -1;
+    vCount[0] := 0; vCount[1] := 0;
+    for I := vBeg to vEnd do
+      with CmpItems[I]^ do begin
+        if FRow[vFrom] <> -1 then begin
+          if vFirst = -1 then
+            vFirst := FRow[vFrom];
+          Inc(vCount[vFrom]);
+        end;
+        if FRow[ATo] <> -1 then begin
+          if vIndex = -1 then
+            vIndex := FRow[ATo];
+          Inc(vCount[ATo]);
+        end;
+      end;
+    if vIndex = -1 then begin
+      { Only new rows. They go after the row that is before the block }
+      vIndex := 0;
+      for I := vBeg - 1 downto 0 do
+        if CmpItems[I].FRow[ATo] <> -1 then begin
+          vIndex := CmpItems[I].FRow[ATo] + 1;
+          Break;
+        end;
+    end;
+
+    Result := mrNotExact;
+    if not vDest.IsExact then
+      Exit;
+    if not vSource.IsExact then begin
+      ABadSide := vFrom;
+      Exit;
+    end;
+
+    vUndo := TTextUndo.Create;
+    vRows := TStrList.Create;
+    try
+      { The copied rows get the line endings of the other text, unless these are compared too }
+      vLineEnd := vDest.GetLineEnd;
+      for I := vFirst to vFirst + vCount[vFrom] - 1 do begin
+        vStr := vSource[I];
+        vRowEnd := GetRowEnd(vStr);
+        if optTextIgnoreCRLF and (vLineEnd <> '') and (vRowEnd <> '') then
+          vStr := Copy(vStr, 1, Length(vStr) - Length(vRowEnd)) + vLineEnd;
+        vRows.Add(vStr);
+      end;
+
+      { Only the last row of a text may have no line ending }
+      if vLineEnd = '' then
+        vLineEnd := vSource.GetLineEnd;
+      if vLineEnd = '' then
+        vLineEnd := #13#10;
+      if vRows.Count > 0 then begin
+        I := vRows.Count - 1;
+        if (vIndex + vCount[ATo] < vDest.Count) and (GetRowEnd(vRows[I]) = '') then
+          vRows[I] := vRows[I] + vLineEnd;
+        if (vIndex > 0) and (GetRowEnd(vDest[vIndex - 1]) = '') then begin
+          Dec(vIndex);
+          Inc(vCount[ATo]);
+          vRows.Insert(0, vDest[vIndex] + vLineEnd);
+        end;
+      end;
+
+      vAll := '';
+      for I := 0 to vRows.Count - 1 do
+        if not StrIsAscii(vRows[I]) then
+          { Other rows fit any code page }
+          vAll := vAll + vRows[I];
+
+      vNewFormat := vDest.FFormat;
+      vNewBOM := vDest.FHasBOM;
+      if (vDest.Count = 0) and not vDest.FHasBOM then begin
+        { An empty file has no format }
+        vNewFormat := vSource.FFormat;
+        vNewBOM := vSource.FHasBOM;
+      end else
+      if (vAll <> '') and (vNewFormat <> vSource.FFormat) and (vNewFormat <> sffUnicode) and not vNewBOM and vDest.IsAscii then
+        { Only ASCII characters, so this file can be in any code page: now it gets the one of the copied text }
+        if vSource.FFormat = sffUnicode then
+          vNewFormat := sffUTF8
+        else
+          vNewFormat := vSource.FFormat;
+
+      if (vAll <> '') and (DecodeData(EncodeData(vAll, vNewFormat, False), vNewFormat) <> vAll) then begin
+        Result := mrCodePage;
+        Exit;
+      end;
+
+      vUndo.FSide := ATo;
+      vUndo.FIndex := vIndex;
+      vUndo.FCount := vRows.Count;
+      vUndo.FFormat := vDest.FFormat;
+      vUndo.FHasBOM := vDest.FHasBOM;
+      for I := vIndex to vIndex + vCount[ATo] - 1 do
+        vUndo.FRows.Add(vDest[I]);
+
+      vDest.ReplaceRows(vIndex, vCount[ATo], vRows);
+      vDest.FFormat := vNewFormat;
+      vDest.FHasBOM := vNewBOM;
+      if vDest.FSaved > vDest.FVersion then
+        { That version was undone, now it is lost }
+        vDest.FSaved := -1;
+      Inc(vDest.FVersion);
+
+      FUndo.Add(vUndo);
+      vUndo := nil;
+
+      if vFirst <> -1 then begin
+        FMergedSide := vFrom;
+        FMergedRow := vFirst;
+      end else
+      begin
+        FMergedSide := ATo;
+        FMergedRow := vIndex;
+      end;
+      Result := mrOk;
+
+    finally
+      FreeObj(vRows);
+      FreeObj(vUndo);
+    end;
+
+    Compare;
+  end;
+
+
+  function TTextDiff.UndoChange :Boolean;
+  var
+    vUndo :TTextUndo;
+  begin
+    Result := FUndo.Count > 0;
+    if not Result then
+      Exit;
+    vUndo := FUndo[FUndo.Count - 1];
+    with FText[vUndo.FSide] do begin
+      ReplaceRows(vUndo.FIndex, vUndo.FCount, vUndo.FRows);
+      FFormat := vUndo.FFormat;
+      FHasBOM := vUndo.FHasBOM;
+      Dec(FVersion);
+    end;
+    FMergedSide := vUndo.FSide;
+    FMergedRow := vUndo.FIndex;
+    FUndo.FreeAt(FUndo.Count - 1);
+    Compare;
+  end;
+
+
+  function TTextDiff.GetMergedRow :Integer;
+  var
+    I, vRow :Integer;
+  begin
+    { After the previous row of the text: the place may have rows only in the other one }
+    Result := 0;
+    for I := 0 to DiffCount - 1 do begin
+      vRow := CmpItems[I].FRow[FMergedSide];
+      if vRow >= FMergedRow then
+        Exit;
+      if vRow <> -1 then
+        Result := I + 1;
+    end;
   end;
 
 

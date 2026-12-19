@@ -31,6 +31,7 @@ interface
     VisCompCtrl,
     VisCompFiles,
     VisCompOpers,
+    VisCompCopy,
     VisCompTextsDlg;
 
 
@@ -115,6 +116,9 @@ interface
 //    function GetNearestPresentItem(ARow :Integer) :TCmpFileItem;
 
       procedure ReinitAndSaveCurrent(AItem :TCmpFileItem = nil);
+      procedure ReinitAfterChange(AItem :TCmpFileItem);
+      procedure CopyToSide(ATo :Integer);
+      procedure CopyToOtherSide;
       procedure ToggleOption(var AOption :Boolean; ANeedUpdateDigest :Boolean = False);
       procedure SetOrder(AOrder :Integer; ADiffAtTop :Boolean);
 
@@ -1040,6 +1044,8 @@ interface
       GetMsg(StrMView1),
       GetMsg(StrMEdit1),
       GetMsg(StrMCopy1),
+      GetMsg(strMCopyRight),
+      GetMsg(strMCopyLeft),
       GetMsg(StrMMove1),
       GetMsg(StrMDelete1),
       '',
@@ -1059,16 +1065,18 @@ interface
         1:  {-};
         2:  ViewOrEditCurrent(False);
         3:  ViewOrEditCurrent(True);
-        4:  Sorry;
-        5:  Sorry;
-        6:  Sorry;
-        7:  {-};
-        8:  CompareSelectedContents;
-        9:  GotoCurrent;
-        10: SendToTempPanel;
-        11: {-};
-        12: SortByDlg;
-        13: OptionsMenu;
+        4:  CopyToOtherSide;
+        5:  CopyToSide(1);
+        6:  CopyToSide(0);
+        7:  Sorry;
+        8:  Sorry;
+        9:  {-};
+        10: CompareSelectedContents;
+        11: GotoCurrent;
+        12: SendToTempPanel;
+        13: {-};
+        14: SortByDlg;
+        15: OptionsMenu;
       end;
 
     finally
@@ -1246,6 +1254,99 @@ interface
   end;
 
 
+  { The current item may be not in the list any more (same files are hidden...), then its neighbour becomes current }
+  procedure TFilesDlg.ReinitAfterChange(AItem :TCmpFileItem);
+  var
+    vRow, vTop, vIndex :Integer;
+  begin
+    UpdateFolderDidgets(FComp.Results);
+    SendMsg(DM_ENABLEREDRAW, 0, 0);
+    try
+      vRow := FGrid.CurRow;
+      vTop := FGrid.DeltaY;
+      ReinitGrid;
+      vIndex := FindItem(AItem);
+      if vIndex < 0 then
+        vIndex := vRow;
+      FGrid.ScrollTo(FGrid.DeltaX, vTop);
+      SetCurrent( vIndex, lmScroll );
+    finally
+      SendMsg(DM_ENABLEREDRAW, 1, 0);
+    end;
+  end;
+
+
+  { Copies the selected items, or the current one if nothing is selected }
+  procedure TFilesDlg.CopyToSide(ATo :Integer);
+  var
+    I :Integer;
+    vRec :PFilterRec;
+    vItem :TCmpFileItem;
+    vList :TStringList;
+    vSelected :Boolean;
+  begin
+    if not FComp.CanCopyFiles then begin
+      ShowMessage(GetMsgStr(strTitle), GetMsgStr(strErrMergeSides), FMSG_WARNING or FMSG_MB_OK);
+      Exit;
+    end;
+
+    vList := TStringList.Create;
+    try
+      vSelected := False;
+      for I := 0 to FGrid.RowCount - 1 do begin
+        vRec := FFilter.PItems[I];
+        if (vRec.FItem <> nil) and (vRec.FSel <> 0) then begin
+          vSelected := True;
+          { It may be selected only on one side }
+          if faPresent and vRec.FItem.Attr[1 - ATo] <> 0 then
+            vList.AddObject('', vRec.FItem);
+        end;
+      end;
+
+      vItem := GetCurrentItem;
+      if not vSelected and (vItem <> nil) and (faPresent and vItem.Attr[1 - ATo] <> 0) then
+        vList.AddObject('', vItem);
+
+      if vList.Count = 0 then begin
+        if not vSelected and (vItem = nil) then
+          Beep
+        else
+          ShowMessage(GetMsgStr(strTitle), GetMsgStr(strNothingToCopy), FMSG_MB_OK);
+        Exit;
+      end;
+
+      if CopyItems(FComp, vList, ATo) then
+        ReinitAfterChange(vItem);
+
+    finally
+      FreeObj(vList);
+    end;
+  end;
+
+
+  procedure TFilesDlg.CopyToOtherSide;
+  var
+    vSide :Integer;
+    vItem :TCmpFileItem;
+  begin
+    vSide := GetCurSide;
+    vItem := GetCurrentItem;
+    if (vSide = -1) and (vItem <> nil) and not vItem.BothAttr(faPresent) and (FSelectedCount[0] + FSelectedCount[1] = 0) then
+      { The file is only on one side }
+      vSide := IntIf(faPresent and vItem.Attr[0] <> 0, 0, 1);
+    if (vSide = -1) and FComp.CanCopyFiles then begin
+      { The whole line is current }
+      case ShowMessageBut(GetMsgStr(strTitle), GetMsgStr(strCopyWhere), [GetMsgStr(strToRightBut), GetMsgStr(strToLeftBut), GetMsgStr(strCancel)]) of
+        0: vSide := 0;
+        1: vSide := 1;
+      else
+        Exit;
+      end;
+    end;
+    CopyToSide(IntIf(vSide = 1, 0, 1));
+  end;
+
+
   procedure TFilesDlg.ToggleOption(var AOption :Boolean; ANeedUpdateDigest :Boolean = False);
   begin
     AOption := not AOption;
@@ -1390,6 +1491,7 @@ interface
   var
     vItem :TCmpFileItem;
     vCmd, vParam, vFile1, vFile2 :TString;
+    vList :TStringList;
   begin
     if not FComp.CanCompareContents then
       begin Beep; Exit; end;
@@ -1415,11 +1517,25 @@ interface
         begin Beep; Exit; end;
 
       if StrEqual(optCompareCmd, cPlugMenuPrefix + ':') then begin
-        CompareTextsEx(
+        if CompareTextsEx(
           vFile1,
           vFile2,
           FComp.ViewFileName(vItem, 0),
-          FComp.ViewFileName(vItem, 1));
+          FComp.ViewFileName(vItem, 1),
+          FComp.CanCopyFiles)
+        then begin
+          { Something was merged and saved }
+          FComp.UpdateItemInfo(vItem);
+          vItem.Content := ccNoCompare;
+          vList := TStringList.Create;
+          try
+            vList.AddObject('', vItem);
+            FComp.CompareFilesContents('', vList);
+          finally
+            FreeObj(vList);
+          end;
+          ReinitAfterChange(vItem);
+        end;
       end else
       begin
         vParam := '"' + vFile1 + '" "' + vFile2 + '"';
@@ -1828,7 +1944,11 @@ interface
       KEY_F4:
         ViewOrEditCurrent(True);
       KEY_F5:
-        Sorry;
+        CopyToOtherSide;
+      KEY_ALTRIGHT:
+        CopyToSide(1);
+      KEY_ALTLEFT:
+        CopyToSide(0);
       KEY_F6:
         Sorry;
       KEY_F8:

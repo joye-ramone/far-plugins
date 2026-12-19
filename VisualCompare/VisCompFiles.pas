@@ -74,6 +74,7 @@ interface
     public
       procedure CleanupDeletedItems;
       function GetFolder(AVer :Integer) :TString;
+      procedure SetFolder(AVer :Integer; const AFolder :TString);
     end;
 
 
@@ -136,6 +137,9 @@ interface
       function CanGetCRC :Boolean; virtual;
       function CanReadFile :Boolean; virtual;
 
+      { An ordinary folder: files can be copied to it }
+      function CanWriteFile :Boolean; virtual;
+
       { An archive or another plugin panel: files must be extracted to be read }
       function IsArchive :Boolean; virtual;
       { Adds files and folders (with '\' at the end) of AFolder to the extracted ones }
@@ -154,6 +158,7 @@ interface
     TFileProvider = class(TDataProvider)
     public
       procedure Enumerate(const AFolder :TString); override;
+      function CanWriteFile :Boolean; override;
     end;
 
     TSVNProvider = class(TDataProvider)
@@ -233,6 +238,15 @@ interface
       function CanGetFile(ASide :Integer) :Boolean;
       function CanReadFile(ASide :Integer) :Boolean;
       function HasArchive :Boolean;
+      { Both sides are ordinary folders. False if there is an archive on any side, even if the other one is a folder }
+      function CanCopyFiles :Boolean;
+
+      { Reads the contents of a folder that was not scanned before. False if it is not needed }
+      function ScanItem(AItem :TCmpFileItem) :Boolean;
+
+      procedure InitProgress;
+      procedure DoneProgress;
+      procedure ShowProgress(const AMess :TString; APerc :Integer; const ATitle :TString = '');
 
       procedure AddItem(const AName :TString; Attr :Word; ASize :Int64; ATime :Integer; ACRC :TCRC = 0);
 
@@ -260,16 +274,19 @@ interface
       FCurFile   :TString;
 
       procedure InitMasks;
-      procedure InitProgress;
-      procedure DoneProgress;
-      procedure ShowProgress(const AMess :TString; APerc :Integer);
+      procedure UpdateProgress1(const AFolder :TString);
+      procedure ScanFolders(AList :TCmpFolder; const AFolder1, AFolder2 :TString);
       procedure UpdateProgress2(AddSize :Int64);
       procedure CompareItem(AItem :TCmpFileItem);
 
     public
       property Results :TCmpFolder read FResults;
+      property ProgressWidth :Integer read FWidth;
     end;
 
+
+  { Asks and raises ECtrlBreak if Esc was pressed }
+  procedure CheckInterrupt;
 
   procedure UpdateFolderDidgets(AList :TCmpFolder);
 
@@ -410,6 +427,15 @@ interface
       Result := Folder1
     else
       Result := Folder2;
+  end;
+
+
+  procedure TCmpFolder.SetFolder(AVer :Integer; const AFolder :TString);
+  begin
+    if AVer = 0 then
+      Folder1 := AFolder
+    else
+      Folder2 := AFolder;
   end;
 
 
@@ -575,6 +601,12 @@ interface
   end;
 
 
+  function TDataProvider.CanWriteFile :Boolean; {virtual;}
+  begin
+    Result := False;
+  end;
+
+
   function TDataProvider.IsArchive :Boolean; {virtual;}
   begin
     Result := False;
@@ -650,6 +682,12 @@ interface
 
 
  {-----------------------------------------------------------------------------}
+
+  function TFileProvider.CanWriteFile :Boolean; {override;}
+  begin
+    Result := True;
+  end;
+
 
   procedure TFileProvider.Enumerate(const AFolder :TString); {override;}
 
@@ -1101,7 +1139,7 @@ interface
   end;
 
 
-  procedure TComparator.ShowProgress(const AMess :TString; APerc :Integer);
+  procedure TComparator.ShowProgress(const AMess :TString; APerc :Integer; const ATitle :TString = '');
   var
     vMess :TFarStr;
   begin
@@ -1111,7 +1149,7 @@ interface
       vMess := AMess
     else
       vMess := AMess + #10 + GetProgressStr(FWidth, APerc);
-    ShowMessage(GetMsgStr(strCompareProgress), vMess, 0)
+    ShowMessage(StrIf(ATitle <> '', ATitle, GetMsgStr(strCompareProgress)), vMess, 0)
   end;
 
 
@@ -1160,69 +1198,68 @@ interface
   end;
 
 
-  procedure TComparator.CompareFolders; {virtual;}
+  procedure TComparator.UpdateProgress1(const AFolder :TString);
+  begin
+    ShowProgress(
+//    Format('Files: %d   Folders: %d   Time: %d sec', [FFiles, FFolders, TickCountDiff(GetTickCount, FStart) div 1000]) + #10 +
+      Format(GetMsgStr(strProgressInfo1), [FFiles, FFolders, TickCountDiff(GetTickCount, FStart) div 1000]) + #10 +
+      StrLeftAjust(AFolder, FWidth), -1);
+  end;
 
-    procedure UpdateMessage1(const AFolder :TString);
-    begin
-      ShowProgress(
-//      Format('Files: %d   Folders: %d   Time: %d sec', [FFiles, FFolders, TickCountDiff(GetTickCount, FStart) div 1000]) + #10 +
-        Format(GetMsgStr(strProgressInfo1), [FFiles, FFolders, TickCountDiff(GetTickCount, FStart) div 1000]) + #10 +
-        StrLeftAjust(AFolder, FWidth), -1);
+
+  procedure TComparator.ScanFolders(AList :TCmpFolder; const AFolder1, AFolder2 :TString);
+  var
+    I :Integer;
+    vItem :TCmpFileItem;
+    vFolder1, vFolder2 :TString;
+  begin
+//  TraceF('"%s" <-> "%s"', [AFolder1, AFolder2]);
+
+    FCurList := AList;
+
+    if AFolder1 <> #1 then begin
+      AList.Folder1 := FSources[0].MakePath(AFolder1);
+      Inc(FFolders);
+      if SafeCheck(FLast) then
+        UpdateProgress1(AList.Folder1);
+      FCurVer := 0;
+      FSources[0].Enumerate(AFolder1);
     end;
 
+    if AFolder2 <> #1 then begin
+      AList.Folder2 := FSources[1].MakePath(AFolder2);
+      Inc(FFolders);
+      if SafeCheck(FLast) then
+        UpdateProgress1(AList.Folder2);
+      FCurVer := 1;
+      FSources[1].Enumerate(AFolder2);
+    end;
 
-    procedure LocCompare(AList :TCmpFolder; const AFolder1, AFolder2 :TString);
-    var
-      I :Integer;
-      vItem :TCmpFileItem;
-      vFolder1, vFolder2 :TString;
-    begin
-//    TraceF('"%s" <-> "%s"', [AFolder1, AFolder2]);
+    if optScanRecursive and FSources[0].CanRecurse and FSources[1].CanRecurse then begin
+      for I := 0 to AList.Count - 1 do begin
+        vItem := AList[I];
+        if vItem.IsFolder then begin
+          if optNoScanOrphan and not vItem.BothAttr(faPresent) then
+            { Пропускаем непарные каталоги }
+            Continue;
 
-      FCurList := AList;
+          vItem.Subs := TCmpFolder.Create;
+          vItem.Subs.ParentItem := vItem;
 
-      if AFolder1 <> #1 then begin
-        AList.Folder1 := FSources[0].MakePath(AFolder1);
-        Inc(FFolders);
-        if SafeCheck(FLast) then
-          UpdateMessage1(AList.Folder1);
-        FCurVer := 0;
-        FSources[0].Enumerate(AFolder1);
-      end;
+          vFolder1 := #1;
+          if (faDirectory and vItem.Attr[0] <> 0) and FSources[0].CanRecurse then
+            vFolder1 := AddFileName(AFolder1, RemoveBackSlash(vItem.Name));
+          vFolder2 := #1;
+          if (faDirectory and vItem.Attr[1] <> 0) and FSources[1].CanRecurse then
+            vFolder2 := AddFileName(AFolder2, RemoveBackSlash(vItem.Name));
 
-      if AFolder2 <> #1 then begin
-        AList.Folder2 := FSources[1].MakePath(AFolder2);
-        Inc(FFolders);
-        if SafeCheck(FLast) then
-          UpdateMessage1(AList.Folder2);
-        FCurVer := 1;
-        FSources[1].Enumerate(AFolder2);
-      end;
-
-      if optScanRecursive and FSources[0].CanRecurse and FSources[1].CanRecurse then begin
-        for I := 0 to AList.Count - 1 do begin
-          vItem := AList[I];
-          if vItem.IsFolder then begin
-            if optNoScanOrphan and not vItem.BothAttr(faPresent) then
-              { Пропускаем непарные каталоги }
-              Continue;
-
-            vItem.Subs := TCmpFolder.Create;
-            vItem.Subs.ParentItem := vItem;
-
-            vFolder1 := #1;
-            if (faDirectory and vItem.Attr[0] <> 0) and FSources[0].CanRecurse then
-              vFolder1 := AddFileName(AFolder1, RemoveBackSlash(vItem.Name));
-            vFolder2 := #1;
-            if (faDirectory and vItem.Attr[1] <> 0) and FSources[1].CanRecurse then
-              vFolder2 := AddFileName(AFolder2, RemoveBackSlash(vItem.Name));
-
-            LocCompare(vItem.Subs, vFolder1, vFolder2);
-          end;
+          ScanFolders(vItem.Subs, vFolder1, vFolder2);
         end;
       end;
     end;
+  end;
 
+  procedure TComparator.CompareFolders; {virtual;}
   begin
     InitProgress;
     try
@@ -1231,7 +1268,7 @@ interface
       FStart := GetTickCount;
 
       try
-        LocCompare(FResults, '', '');
+        ScanFolders(FResults, '', '');
 
         if optScanContents then begin
           if (CanCompareContents and (optScanArchives or not HasArchive)) or CanCompareCRC then
@@ -1249,6 +1286,52 @@ interface
       DoneProgress;
     end;
   end; {CompareFolders}
+
+
+  function TComparator.ScanItem(AItem :TCmpFileItem) :Boolean;
+  var
+    vFolder :TString;
+    vItem :TCmpFileItem;
+  begin
+    Result := False;
+    if not optScanRecursive or (AItem.Subs <> nil) or not AItem.BothAttr(faPresent or faDirectory) then
+      Exit;
+
+    { Relative to the compared folders }
+    vFolder := RemoveBackSlash(AItem.Name);
+    vItem := AItem.ParentGroup.ParentItem;
+    while vItem <> nil do begin
+      vFolder := AddFileName(RemoveBackSlash(vItem.Name), vFolder);
+      vItem := vItem.ParentGroup.ParentItem;
+    end;
+
+    AItem.Subs := TCmpFolder.Create;
+    AItem.Subs.ParentItem := AItem;
+
+    InitProgress;
+    try
+      FFiles := 0;
+      FFolders := 0;
+      FStart := GetTickCount;
+      try
+        ScanFolders(AItem.Subs, vFolder, vFolder);
+      except
+        on E :ECtrlBreak do
+          {Nothing};
+        else
+          raise;
+      end;
+    finally
+      DoneProgress;
+    end;
+    Result := True;
+  end;
+
+
+  function TComparator.CanCopyFiles :Boolean;
+  begin
+    Result := FSources[0].CanWriteFile and FSources[1].CanWriteFile;
+  end;
 
 
   function TComparator.CanGetFile(ASide :Integer) :Boolean;

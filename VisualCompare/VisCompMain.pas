@@ -221,7 +221,7 @@ interface
         vStr2 := FarExpandFileNameEx(ExtractParamStr(AStr));
 
         if (vStr1 <> '') and WinFileExists(vStr1) and (vStr2 <> '') and WinFileExists(vStr2) then
-          CompareTexts(vStr1, vStr2)
+          CompareTexts(vStr1, vStr2, True)
         else
           CompareFolders2(vStr1, vStr2);
 

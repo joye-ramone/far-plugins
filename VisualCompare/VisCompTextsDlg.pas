@@ -76,6 +76,9 @@ interface
 
       FSetChanged     :Boolean;
 
+      FAllowMerge     :Boolean;
+      FWasSaved       :Boolean;
+
 
       procedure GridCellClick(ASender :TFarGrid; ACol, ARow :Integer; AButton :Integer; ADouble :Boolean);
       procedure GridPosChange(ASender :TFarGrid);
@@ -108,6 +111,10 @@ interface
       procedure GotoNextDiff(AForward :Boolean; AFirst :Boolean = False);
       procedure ViewOrEditCurrent(AEdit :Boolean);
       procedure ChangeFileFormat;
+      procedure ShowMerged;
+      procedure MergeCurrent(ATo :Integer);
+      procedure UndoMerge;
+      function SaveChanges(ACanDiscard :Boolean) :Boolean;
       procedure MainMenu;
       procedure OptionsMenu;
       procedure ColorsMenu;
@@ -121,10 +128,11 @@ interface
   var
     GEditorTopRow :Integer = -1;
 
-  procedure ShowTextsDlg(ADiff :TTextDiff);
+  { AAllowMerge - both files are ordinary files on disk, not extracted from somewhere. True if one of them was saved }
+  function ShowTextsDlg(ADiff :TTextDiff; AAllowMerge :Boolean) :Boolean;
 
-  procedure CompareTexts(const AFileName1, AFileName2 :TString);
-  procedure CompareTextsEx(const AFileName1, AFileName2, AViewName1, AViewName2 :TString);
+  procedure CompareTexts(const AFileName1, AFileName2 :TString; AAllowMerge :Boolean = False);
+  function CompareTextsEx(const AFileName1, AFileName2, AViewName1, AViewName2 :TString; AAllowMerge :Boolean) :Boolean;
 
 {******************************************************************************}
 {******************************} implementation {******************************}
@@ -341,7 +349,7 @@ interface
 
   function TTextsDlg.CloseDialog(ItemID :Integer) :Boolean; {override;}
   begin
-    Result := inherited CloseDialog(ItemID);
+    Result := inherited CloseDialog(ItemID) and SaveChanges(True);
     if Result and FSetChanged then
       WriteSetup;
   end;
@@ -463,7 +471,7 @@ interface
     vStr2 := cFormatNames[FDiff.Text[0].Format];
     vLen := FHeadWidth1 - Length(vStr2) - 1 - 2;
     vStr := StrLeftAjust(ReduceFileName(vStr, vLen), vLen + 2);
-    SetText(IdHead1, ' ' + vStr + vStr2);
+    SetText(IdHead1, StrIf(FDiff.Text[0].Changed, '*', ' ') + vStr + vStr2);
 
     vStr := FDiff.Text[1].ViewName;
     if vStr = '' then
@@ -471,7 +479,7 @@ interface
     vStr2 := cFormatNames[FDiff.Text[1].Format];
     vLen := FHeadWidth2 - Length(vStr2) - 1 - 2;
     vStr := StrLeftAjust(ReduceFileName(vStr, vLen), vLen + 2);
-    SetText(IdHead2, ' ' + vStr + vStr2);
+    SetText(IdHead2, StrIf(FDiff.Text[1].Changed, '*', ' ') + vStr + vStr2);
   end;
 
 
@@ -964,6 +972,9 @@ interface
     if vSide = -1 then
       begin Beep; Exit; end;
 
+    if AEdit and not SaveChanges(True) then
+      Exit;
+
     { Глючит, если в процессе просмотра/редактирования файла изменить размер консоли...}
 //  SendMsg(DM_ShowDialog, 0, 0);
     vSave := FARAPI.SaveScreen(0, 0, -1, -1);
@@ -1146,12 +1157,139 @@ interface
         end;
       end else
       if vMenu.ResIdx <> Byte(vText.Format) then begin
+        if not SaveChanges(True) then
+          Exit;
+        if FDiff.Text[1 - vSide].Changed then
+          { The user does not want these changes }
+          FDiff.Text[1 - vSide].LoadFile(FDiff.Text[1 - vSide].Format);
         vText.LoadFile(TStrFileFormat(vMenu.ResIdx));
+        FDiff.ClearUndo;
         ReinitAndSaveCurrent(True);
       end;
 
     finally
       FreeObj(vMenu);
+    end;
+  end;
+
+
+ {-----------------------------------------------------------------------------}
+
+  { Shows the place that was changed last, at the same height in the window }
+  procedure TTextsDlg.ShowMerged;
+  var
+    vGrid :TFarEdit;
+    vTop, vRow :Integer;
+  begin
+    vGrid := GetCurGrid;
+    if vGrid = nil then
+      vGrid := FGrid1;
+    vTop := vGrid.CurRow - vGrid.DeltaY;
+    ReinitGrid;
+    vGrid.ClearSelection;
+    vRow := FDiff.GetMergedRow;
+    vGrid.GotoLocation(vGrid.CurCol, vRow, lmSimple);
+    vGrid.ScrollTo(vGrid.DeltaX, vRow - vTop);
+    vGrid.GotoLocation(vGrid.CurCol, vRow, lmScroll);
+    SyncGrids(vGrid);
+    SendMsg(DM_REDRAW, 0, 0);
+    vGrid.MoveCursor;
+  end;
+
+
+  procedure TTextsDlg.MergeCurrent(ATo :Integer);
+  var
+    vGrid :TFarEdit;
+    vBadSide :Integer;
+  begin
+    if not FAllowMerge then begin
+      ShowMessage(GetMsgStr(strMergeTitle), GetMsgStr(strErrMergeSides), FMSG_WARNING or FMSG_MB_OK);
+      Exit;
+    end;
+
+    vGrid := GetCurGrid;
+    if vGrid = nil then
+      begin Beep; Exit; end;
+
+    case FDiff.MergeChange(vGrid.CurRow, ATo, vBadSide) of
+      mrOk:
+        ShowMerged;
+      mrNotExact:
+        ShowMessage(GetMsgStr(strMergeTitle), Format(GetMsgStr(strErrMergeBinary), [ExtractFileName(FDiff.Text[vBadSide].Name)]), FMSG_WARNING or FMSG_MB_OK);
+      mrCodePage:
+        ShowMessage(GetMsgStr(strMergeTitle), Format(GetMsgStr(strErrMergeCodePage),
+          [ExtractFileName(FDiff.Text[vBadSide].Name), cFormatNames[FDiff.Text[vBadSide].Format]]), FMSG_WARNING or FMSG_MB_OK);
+    else
+      Beep;
+    end;
+  end;
+
+
+  procedure TTextsDlg.UndoMerge;
+  begin
+    if FDiff.UndoChange then
+      ShowMerged
+    else
+      Beep;
+  end;
+
+
+  { False if the user wants to stay, or a file was not saved. ACanDiscard - the changes are going to be lost }
+  function TTextsDlg.SaveChanges(ACanDiscard :Boolean) :Boolean;
+  var
+    I, vRes, vLen :Integer;
+    vNames :TString;
+  begin
+    Result := not FDiff.IsChanged;
+    if Result then begin
+      if not ACanDiscard then
+        Beep;
+      Exit;
+    end;
+
+    vLen := FarGetWindowSize.CX - 20;
+    vNames := '';
+    for I := 0 to 1 do
+      if FDiff.Text[I].Changed then
+        vNames := vNames + ReduceFileName(FDiff.Text[I].Name, vLen) + #10;
+
+    vNames := GetMsgStr(strSaveFiles) + #10 + vNames + #1#10 + GetMsgStr(strBackupNames);
+    if ACanDiscard then
+      vRes := ShowMessageBut(GetMsgStr(strMergeTitle), vNames, [GetMsgStr(strSaveBut), GetMsgStr(strDiscardBut), GetMsgStr(strCancel)], FMSG_WARNING)
+    else begin
+      vRes := ShowMessageBut(GetMsgStr(strMergeTitle), vNames, [GetMsgStr(strSaveBut), GetMsgStr(strCancel)]);
+      if vRes = 1 then
+        vRes := -1;
+    end;
+
+    if vRes = 1 then begin
+      Result := True;
+      Exit;
+    end;
+    if vRes <> 0 then
+      Exit;
+
+    try
+      for I := 0 to 1 do
+        if FDiff.Text[I].Changed then begin
+          if not FDiff.Text[I].IsSameOnDisk then
+            if ShowMessageBut(GetMsgStr(strWarning), Format(GetMsgStr(strFileWasChanged), [ReduceFileName(FDiff.Text[I].Name, vLen)]),
+              [GetMsgStr(strOverwriteBut), GetMsgStr(strCancel)], FMSG_WARNING) <> 0
+            then
+              Break;
+          try
+            FDiff.Text[I].SaveFile;
+            FWasSaved := True;
+          except
+            on E :Exception do begin
+              ShowMessage(GetMsgStr(strError), Format(GetMsgStr(strErrSave), [ReduceFileName(FDiff.Text[I].Name, vLen)]) + #10 + E.Message, FMSG_WARNING or FMSG_MB_OK);
+              Break;
+            end;
+          end;
+        end;
+    finally
+      Result := not FDiff.IsChanged;
+      UpdateHeader;
     end;
   end;
 
@@ -1165,6 +1303,11 @@ interface
     [
       GetMsg(StrMNextDiff),
       GetMsg(StrMPrevDiff),
+      '',
+      GetMsg(strMMergeRight),
+      GetMsg(strMMergeLeft),
+      GetMsg(strMUndo),
+      GetMsg(strMSave),
       '',
       GetMsg(StrMView2),
       GetMsg(StrMEdit2),
@@ -1180,11 +1323,16 @@ interface
         0: GotoNextDiff(True);
         1: GotoNextDiff(False);
         2: {};
-        3: ViewOrEditCurrent(False);
-        4: ViewOrEditCurrent(True);
-        5: ChangeFileFormat;
-        6: {};
-        7: OptionsMenu;
+        3: MergeCurrent(1);
+        4: MergeCurrent(0);
+        5: UndoMerge;
+        6: SaveChanges(False);
+        7: {};
+        8: ViewOrEditCurrent(False);
+        9: ViewOrEditCurrent(True);
+       10: ChangeFileFormat;
+       11: {};
+       12: OptionsMenu;
       end;
     finally
       FreeObj(vMenu);
@@ -1334,6 +1482,15 @@ interface
       KEY_ALTDOWN:
         GotoNextDiff(True);
 
+      KEY_ALTRIGHT:
+        MergeCurrent(1);
+      KEY_ALTLEFT:
+        MergeCurrent(0);
+      KEY_CTRLZ:
+        UndoMerge;
+      KEY_CTRLS:
+        SaveChanges(False);
+
       KEY_F2:
         MainMenu;
       KEY_F3:
@@ -1427,17 +1584,18 @@ interface
  {                                                                             }
  {-----------------------------------------------------------------------------}
 
-  procedure ShowTextsDlg(ADiff :TTextDiff);
+  function ShowTextsDlg(ADiff :TTextDiff; AAllowMerge :Boolean) :Boolean;
   var
     vDlg :TTextsDlg;
   begin
     vDlg := TTextsDlg.Create;
     try
       vDlg.FDiff := ADiff;
+      vDlg.FAllowMerge := AAllowMerge;
 
       vDlg.FResCmd := 0;
-      if (vDlg.Run = -1) or (vDlg.FResCmd = 0) then
-        Exit;
+      vDlg.Run;
+      Result := vDlg.FWasSaved;
 
     finally
       FreeObj(vDlg);
@@ -1445,13 +1603,13 @@ interface
   end;
 
 
-  procedure CompareTexts(const AFileName1, AFileName2 :TString);
+  procedure CompareTexts(const AFileName1, AFileName2 :TString; AAllowMerge :Boolean = False);
   begin
-    CompareTextsEx(AFileName1, AFileName2, '', '');
+    CompareTextsEx(AFileName1, AFileName2, '', '', AAllowMerge);
   end;
 
 
-  procedure CompareTextsEx(const AFileName1, AFileName2, AViewName1, AViewName2 :TString);
+  function CompareTextsEx(const AFileName1, AFileName2, AViewName1, AViewName2 :TString; AAllowMerge :Boolean) :Boolean;
   var
     vDiff :TTextDiff;
   begin
@@ -1459,7 +1617,7 @@ interface
     try
       vDiff.Text[0].ViewName := AViewName1;
       vDiff.Text[1].ViewName := AViewName2;
-      ShowTextsDlg(vDiff);
+      Result := ShowTextsDlg(vDiff, AAllowMerge);
     finally
       FreeObj(vDiff);
     end;
